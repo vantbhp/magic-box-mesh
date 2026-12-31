@@ -456,7 +456,7 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 	recordTrips := func(reason string) {
 		tripped := m.tripOpenWithScopeLocked(s, now, reason)
 		for _, tr := range tripped {
-			trips = append(trips, tripNotification{sliceID: tr.sliceID, reason: tr.reason})
+			trips = append(trips, tripNotification(tr))
 		}
 		onTripFn = m.onTrip
 	}

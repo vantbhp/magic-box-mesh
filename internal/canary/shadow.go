@@ -57,7 +57,7 @@ func (c *Controller) DispatchShadow(req ShadowRequest) bool {
 		return false
 	}
 	if exp != nil && exp.state != StateActive &&
-		!(exp.state == StateRolledBack && exp.rollbackAction == "set_split_zero_keep_shadow") {
+		(exp.state != StateRolledBack || exp.rollbackAction != "set_split_zero_keep_shadow") {
 		c.mu.Unlock()
 		exp.shadowDropped.Add(1)
 		return false

@@ -55,13 +55,12 @@ func IsEndpointMetadataOrLinkLocal(endpointURL string) (bool, netip.Addr, error)
 	if strings.EqualFold(host, "localhost") {
 		return false, netip.MustParseAddr("127.0.0.1"), nil
 	}
-	addr, parseErr := netip.ParseAddr(host)
-	if parseErr != nil {
-		// Non-literal hostnames are checked separately by AllowedCIDRs / endpoint validation.
-		return false, netip.Addr{}, nil
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		ip := addr.WithZone("").Unmap()
+		return IsBlockedMetadataOrLinkLocalIP(ip), ip, nil
 	}
-	ip := addr.WithZone("").Unmap()
-	return IsBlockedMetadataOrLinkLocalIP(ip), ip, nil
+	// Non-literal hostnames are checked separately by AllowedCIDRs / endpoint validation.
+	return false, netip.Addr{}, nil
 }
 
 // ValidateProbePath verifies that a health or metrics path starts with '/' and contains
