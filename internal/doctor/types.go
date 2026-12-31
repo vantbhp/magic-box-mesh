@@ -40,7 +40,7 @@ const (
 	CheckIDConfigGuards = "MESH-DOC-01"
 	CheckIDBindSecurity = "MESH-DOC-02"
 	CheckIDNetworkPost  = "MESH-DOC-03"
-	CheckIDAuthSecrets  = "MESH-DOC-04"
+	CheckIDAuthSecrets  = "MESH-DOC-04" //nolint:gosec // Diagnostic check identifier, not a credential.
 	CheckIDFileDescr    = "MESH-DOC-05"
 	CheckIDSliceHealth  = "MESH-DOC-06"
 	CheckIDSliceMetrics = "MESH-DOC-07"

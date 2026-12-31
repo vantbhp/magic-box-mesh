@@ -324,7 +324,6 @@ func TestE2E_100StreamSSEIntegrity(t *testing.T) {
 
 			reader := bufio.NewReaderSize(resp.Body, 16*1024)
 			firstTokWant := tag + "-tok-00"
-			sawFirst := false
 			for {
 				line, readErr := reader.ReadString('\n')
 				if strings.HasPrefix(line, "data:") {
@@ -338,7 +337,6 @@ func TestE2E_100StreamSSEIntegrity(t *testing.T) {
 									errCh <- fmt.Sprintf("%s: first token=%q want %q", tag, tok, firstTokWant)
 									return
 								}
-								sawFirst = true
 								streamCancel()
 								return
 							}
@@ -346,7 +344,7 @@ func TestE2E_100StreamSSEIntegrity(t *testing.T) {
 					}
 				}
 				if readErr != nil {
-					if !sawFirst && !errors.Is(readErr, context.Canceled) {
+					if !errors.Is(readErr, context.Canceled) {
 						errCh <- fmt.Sprintf("%s: read before first token: %v", tag, readErr)
 					}
 					return

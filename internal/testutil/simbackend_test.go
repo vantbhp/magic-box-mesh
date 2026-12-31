@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-func doReq(t *testing.T, ctx context.Context, client *http.Client, method, url string, headers map[string]string, body string) *http.Response {
+func doReq(ctx context.Context, t *testing.T, client *http.Client, method, url string, headers map[string]string, body string) *http.Response {
 	t.Helper()
 	var r io.Reader
 	if body != "" {
@@ -49,7 +49,7 @@ func TestSimBackend_ChatCompletionsStreamingAndMetadata(t *testing.T) {
 	defer b.Close()
 
 	client := b.Server.Client()
-	resp := doReq(t, t.Context(), client, http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
+	resp := doReq(t.Context(), t, client, http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
 		"X-Test-Req-ID":       "007",
 		"X-MagicBox-Trace-ID": "trace-abc",
 	}, `{"model":"deepseek-v4-upstream","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
@@ -116,7 +116,7 @@ func TestSimBackend_NonStreamingCompletionsModelsAndEmbeddings(t *testing.T) {
 	client := b.Server.Client()
 
 	// GET /v1/models
-	mResp := doReq(t, t.Context(), client, http.MethodGet, b.URL()+"/v1/models", nil, "")
+	mResp := doReq(t.Context(), t, client, http.MethodGet, b.URL()+"/v1/models", nil, "")
 	defer mResp.Body.Close()
 	if mResp.StatusCode != http.StatusOK {
 		t.Fatalf("/v1/models status = %d, want 200", mResp.StatusCode)
@@ -135,7 +135,7 @@ func TestSimBackend_NonStreamingCompletionsModelsAndEmbeddings(t *testing.T) {
 	}
 
 	// POST /v1/completions (non-streaming)
-	cResp := doReq(t, t.Context(), client, http.MethodPost, b.URL()+"/v1/completions", map[string]string{
+	cResp := doReq(t.Context(), t, client, http.MethodPost, b.URL()+"/v1/completions", map[string]string{
 		"X-Test-Req-ID": "comp1",
 	}, `{"model":"llama-3.3-70b","stream":false,"prompt":"hello"}`)
 	defer cResp.Body.Close()
@@ -161,7 +161,7 @@ func TestSimBackend_NonStreamingCompletionsModelsAndEmbeddings(t *testing.T) {
 	}
 
 	// POST /v1/embeddings
-	eResp := doReq(t, t.Context(), client, http.MethodPost, b.URL()+"/v1/embeddings", nil, `{"model":"llama-3.3-70b","input":"abc"}`)
+	eResp := doReq(t.Context(), t, client, http.MethodPost, b.URL()+"/v1/embeddings", nil, `{"model":"llama-3.3-70b","input":"abc"}`)
 	defer eResp.Body.Close()
 	if eResp.StatusCode != http.StatusOK {
 		t.Fatalf("/v1/embeddings status = %d, want 200", eResp.StatusCode)
@@ -192,7 +192,7 @@ func TestSimBackend_AnthropicMessagesStreamingAndNonStreaming(t *testing.T) {
 	client := b.Server.Client()
 
 	// Streaming /v1/messages
-	sResp := doReq(t, t.Context(), client, http.MethodPost, b.URL()+"/v1/messages", map[string]string{
+	sResp := doReq(t.Context(), t, client, http.MethodPost, b.URL()+"/v1/messages", map[string]string{
 		"X-Test-Req-ID": "anth1",
 	}, `{"model":"claude-compat","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`)
 	defer sResp.Body.Close()
@@ -221,7 +221,7 @@ func TestSimBackend_AnthropicMessagesStreamingAndNonStreaming(t *testing.T) {
 	}
 
 	// Non-streaming /v1/messages
-	jResp := doReq(t, t.Context(), client, http.MethodPost, b.URL()+"/v1/messages", map[string]string{
+	jResp := doReq(t.Context(), t, client, http.MethodPost, b.URL()+"/v1/messages", map[string]string{
 		"X-Test-Req-ID": "anth2",
 	}, `{"model":"claude-compat","stream":false,"max_tokens":2,"messages":[{"role":"user","content":"hi"}]}`)
 	defer jResp.Body.Close()
@@ -371,7 +371,7 @@ func TestSimBackend_MetricsModesAndWaitForScrapes(t *testing.T) {
 			b := NewSimBackend(tc.knobs)
 			defer b.Close()
 
-			resp := doReq(t, t.Context(), b.Server.Client(), http.MethodGet, b.URL()+"/metrics", nil, "")
+			resp := doReq(t.Context(), t, b.Server.Client(), http.MethodGet, b.URL()+"/metrics", nil, "")
 			defer resp.Body.Close()
 
 			if resp.StatusCode != tc.wantCode {
@@ -412,7 +412,7 @@ func TestSimBackend_MetricsRedirectAndFaultOverrides(t *testing.T) {
 	}
 
 	// Verify /metrics returns 302 with Location header.
-	mResp := doReq(t, t.Context(), client, http.MethodGet, b.URL()+"/metrics", nil, "")
+	mResp := doReq(t.Context(), t, client, http.MethodGet, b.URL()+"/metrics", nil, "")
 	defer mResp.Body.Close()
 	if mResp.StatusCode != http.StatusFound {
 		t.Fatalf("/metrics status = %d, want 302", mResp.StatusCode)
@@ -422,7 +422,7 @@ func TestSimBackend_MetricsRedirectAndFaultOverrides(t *testing.T) {
 	}
 
 	// Verify PatchFaultEnabled returns 500 AND still records LastReceivedModel.
-	pResp := doReq(t, t.Context(), client, http.MethodPost, b.URL()+"/v1/chat/completions", nil, `{"model":"patch-target","stream":true}`)
+	pResp := doReq(t.Context(), t, client, http.MethodPost, b.URL()+"/v1/chat/completions", nil, `{"model":"patch-target","stream":true}`)
 	defer pResp.Body.Close()
 	if pResp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("patch fault status = %d, want 500", pResp.StatusCode)
@@ -435,7 +435,7 @@ func TestSimBackend_MetricsRedirectAndFaultOverrides(t *testing.T) {
 	b.UpdateKnobs(func(k *SimKnobs) {
 		k.HTTPStatusOverride = http.StatusServiceUnavailable
 	})
-	oResp := doReq(t, t.Context(), client, http.MethodPost, b.URL()+"/v1/chat/completions", nil, `{"model":"override-target","stream":false}`)
+	oResp := doReq(t.Context(), t, client, http.MethodPost, b.URL()+"/v1/chat/completions", nil, `{"model":"override-target","stream":false}`)
 	defer oResp.Body.Close()
 	if oResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("override status = %d, want 503", oResp.StatusCode)
@@ -464,7 +464,7 @@ func TestSimBackend_StallAfterTokenKeepaliveAndHealthOK(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	resp := doReq(t, ctx, b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
+	resp := doReq(ctx, t, b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
 		"X-Test-Req-ID": "z1",
 	}, `{"model":"zombie-model","stream":true}`)
 	defer resp.Body.Close()
@@ -504,7 +504,7 @@ func TestSimBackend_StallAfterTokenKeepaliveAndHealthOK(t *testing.T) {
 
 	// Verify /health and /readyz STILL return 200 OK while stalled (authentic Zombie-GPU behavior).
 	for _, path := range []string{"/health", "/readyz"} {
-		hResp := doReq(t, ctx, b.Server.Client(), http.MethodGet, b.URL()+path, nil, "")
+		hResp := doReq(ctx, t, b.Server.Client(), http.MethodGet, b.URL()+path, nil, "")
 		hBody, _ := io.ReadAll(hResp.Body)
 		hResp.Body.Close()
 		if hResp.StatusCode != http.StatusOK || !strings.Contains(string(hBody), `"ok"`) {
@@ -538,7 +538,7 @@ func TestSimBackend_SpecialModesReasoningLargeToolDripAndHijack(t *testing.T) {
 		})
 		defer b.Close()
 
-		resp := doReq(t, t.Context(), b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
+		resp := doReq(t.Context(), t, b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
 			"X-Test-Req-ID": "r1",
 		}, `{"model":"deepseek-r1","stream":true}`)
 		defer resp.Body.Close()
@@ -563,7 +563,7 @@ func TestSimBackend_SpecialModesReasoningLargeToolDripAndHijack(t *testing.T) {
 		})
 		defer b.Close()
 
-		resp := doReq(t, t.Context(), b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", nil, `{"model":"coder-model","stream":true}`)
+		resp := doReq(t.Context(), t, b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", nil, `{"model":"coder-model","stream":true}`)
 		defer resp.Body.Close()
 		raw, err := io.ReadAll(resp.Body)
 		if err != nil {
@@ -585,7 +585,7 @@ func TestSimBackend_SpecialModesReasoningLargeToolDripAndHijack(t *testing.T) {
 		})
 		defer b.Close()
 
-		resp := doReq(t, t.Context(), b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
+		resp := doReq(t.Context(), t, b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
 			"X-Test-Req-ID": "d1",
 		}, `{"model":"drip-model","stream":true}`)
 		defer resp.Body.Close()
@@ -610,7 +610,7 @@ func TestSimBackend_SpecialModesReasoningLargeToolDripAndHijack(t *testing.T) {
 		})
 		defer b.Close()
 
-		resp := doReq(t, t.Context(), b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
+		resp := doReq(t.Context(), t, b.Server.Client(), http.MethodPost, b.URL()+"/v1/chat/completions", map[string]string{
 			"X-Test-Req-ID": "h1",
 		}, `{"model":"hijack-model","stream":true}`)
 		defer resp.Body.Close()
@@ -712,7 +712,7 @@ func TestSimBackend_StreamingCompletionsSingleTokenAndUnbufferedStall(t *testing
 		})
 		defer b.Close()
 
-		resp := doReq(t, t.Context(), b.Server.Client(), http.MethodPost, b.URL()+"/v1/completions", map[string]string{
+		resp := doReq(t.Context(), t, b.Server.Client(), http.MethodPost, b.URL()+"/v1/completions", map[string]string{
 			"X-Test-Req-ID": "req-single",
 		}, `{"model":"comp-stream-model","stream":true,"max_tokens":1,"prompt":"ping"}`)
 		defer resp.Body.Close()
@@ -751,7 +751,7 @@ func TestSimBackend_StreamingCompletionsSingleTokenAndUnbufferedStall(t *testing
 		}()
 
 		for range 2 {
-			mResp := doReq(t, t.Context(), b.Server.Client(), http.MethodGet, b.URL()+"/metrics", nil, "")
+			mResp := doReq(t.Context(), t, b.Server.Client(), http.MethodGet, b.URL()+"/metrics", nil, "")
 			_, _ = io.Copy(io.Discard, mResp.Body)
 			mResp.Body.Close()
 		}
@@ -762,7 +762,7 @@ func TestSimBackend_StreamingCompletionsSingleTokenAndUnbufferedStall(t *testing
 			t.Fatal("WaitForScrapes(99) unexpectedly returned true")
 		}
 
-		// Start stalled stream without cancelling client context first; b.Close() must unblock it promptly.
+		// Start stalled stream without canceling client context first; b.Close() must unblock it promptly.
 		reqDone := make(chan struct{})
 		go func() {
 			defer close(reqDone)

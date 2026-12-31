@@ -447,10 +447,6 @@ func (idx *ShardedPrefixIndex) Size() int {
 
 // Start launches the background TTL expiry sweeper guarded against Close() races (TRAP-10).
 func (idx *ShardedPrefixIndex) Start(ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
 	idx.lifeMu.Lock()
 	if idx.closed || idx.started {
 		idx.lifeMu.Unlock()

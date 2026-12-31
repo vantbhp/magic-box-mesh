@@ -475,7 +475,7 @@ func TestEmitter_SSHAndTailscaleNoInsecureOptions(t *testing.T) {
 			}
 		}
 		if bashErr == nil {
-			if out, err := exec.Command(bashBin, "-n", scriptPath).CombinedOutput(); err != nil {
+			if out, err := exec.CommandContext(t.Context(), bashBin, "-n", scriptPath).CombinedOutput(); err != nil {
 				t.Fatalf("bash -n %s failed: %v\n%s", scriptName, err, string(out))
 			}
 		}
@@ -502,7 +502,7 @@ func TestEmitter_SSHAndTailscaleNoInsecureOptions(t *testing.T) {
 	idxA := strings.Index(deployStr, "run_remote_preflight 'node-a-amd'")
 	idxM := strings.Index(deployStr, "run_remote_preflight 'node-m-trn2'")
 	idxZ := strings.Index(deployStr, "run_remote_preflight 'node-z-nvidia'")
-	if !(idxA > 0 && idxM > idxA && idxZ > idxM) {
+	if idxA <= 0 || idxM <= idxA || idxZ <= idxM {
 		t.Fatalf("deploy_ssh.sh nodes not sorted deterministically by node_id (idxA=%d idxM=%d idxZ=%d)", idxA, idxM, idxZ)
 	}
 

@@ -417,6 +417,7 @@ func (rt *meshRouter) attemptPreCommit(
 	targetURL := buildUpstreamURL(cand.Slice.Endpoint, r.URL.Path, r.URL.RawQuery)
 	upstreamCtx, cancelUpstream := context.WithCancel(r.Context())
 
+	//nolint:gosec // G704: targetURL is constructed strictly from planner-validated slice endpoints with redirects disabled.
 	upReq, err := http.NewRequestWithContext(upstreamCtx, r.Method, targetURL, bytes.NewReader(attemptBody))
 	if err != nil {
 		cancelUpstream()

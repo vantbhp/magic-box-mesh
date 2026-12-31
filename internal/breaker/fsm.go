@@ -717,10 +717,6 @@ func (m *FSMManager) snapshotSliceLocked(s *sliceBreaker, now time.Time) SliceBr
 // Start launches the background active half-open decode prober if enabled and probe
 // targets are configured. Calling Start more than once or after Close is a safe no-op.
 func (m *FSMManager) Start(ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
 	m.lifecycleMu.Lock()
 	if m.closed || m.started {
 		m.lifecycleMu.Unlock()

@@ -273,19 +273,19 @@ func TestE2E_CanaryAutoRollback(t *testing.T) {
 	resumeURL := mesh.adminSrv.URL + "/admin/v1/canary/" + expID + "/resume"
 
 	// Unauthenticated POST must be rejected with HTTP 401.
-	unauthStatus := postAdminResume(t, ctx, mesh.client, resumeURL, "")
+	unauthStatus := postAdminResume(ctx, t, mesh.client, resumeURL, "")
 	if unauthStatus != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated canary resume status = %d, want 401", unauthStatus)
 	}
 
 	// Wrong key POST must be rejected with HTTP 401.
-	wrongKeyStatus := postAdminResume(t, ctx, mesh.client, resumeURL, "wrong-admin-key")
+	wrongKeyStatus := postAdminResume(ctx, t, mesh.client, resumeURL, "wrong-admin-key")
 	if wrongKeyStatus != http.StatusUnauthorized {
 		t.Fatalf("wrong-key canary resume status = %d, want 401", wrongKeyStatus)
 	}
 
 	// Valid constant-time X-Admin-API-Key resumes experiment to StateActive.
-	okStatus := postAdminResume(t, ctx, mesh.client, resumeURL, adminToken)
+	okStatus := postAdminResume(ctx, t, mesh.client, resumeURL, adminToken)
 	if okStatus != http.StatusOK {
 		t.Fatalf("authorized canary resume status = %d, want 200", okStatus)
 	}
@@ -309,7 +309,7 @@ func TestE2E_CanaryAutoRollback(t *testing.T) {
 	}
 }
 
-func postAdminResume(t *testing.T, ctx context.Context, client *http.Client, url, apiKey string) int {
+func postAdminResume(ctx context.Context, t *testing.T, client *http.Client, url, apiKey string) int {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, http.NoBody)
 	if err != nil {

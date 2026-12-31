@@ -145,9 +145,9 @@ func TestVersionString(t *testing.T) {
 
 func TestLoader_StrictKnownFieldsRejectsTyposAndMultiDoc(t *testing.T) {
 	t.Run("rejects_unknown_field_typo", func(t *testing.T) {
-		typoYAML := strings.Replace(baseValidYAML(), "require_private_bind: true", "require_privte_bind: true", 1)
+		typoYAML := strings.Replace(baseValidYAML(), "require_private_bind: true", "require_private_bind_unknown: true", 1)
 		if _, err := planner.ParseConfig([]byte(typoYAML)); err == nil {
-			t.Fatal("expected KnownFields(true) error on misspelled field require_privte_bind, got nil")
+			t.Fatal("expected KnownFields(true) error on unknown field require_private_bind_unknown, got nil")
 		}
 	})
 

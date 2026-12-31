@@ -152,7 +152,7 @@ func TestE2E_ZombieGPUTBTCircuitBreaker(t *testing.T) {
 			k.EmitKeepaliveComment = true
 		})
 
-		assertHealth200(t, ctx, mesh.client, bA.URL()+"/health")
+		assertHealth200(ctx, t, mesh.client, bA.URL()+"/health")
 
 		// Trigger 2 stalled streams hitting node-a using a distinct prompt so warmKeys proves O(1) generation bump.
 		stallBody := buildChatRequestBody(t, modelID, "Trigger zombie stall prompt", "Run decode until kernel wedge", nil, true, 0)
@@ -185,7 +185,7 @@ func TestE2E_ZombieGPUTBTCircuitBreaker(t *testing.T) {
 		if got := mesh.prefix.Lookup(warmKeys, []string{"slice-a", "slice-b"})["slice-a"]; got != 0.0 {
 			t.Fatalf("expected slice-a prefix affinity invalidated to 0.0 on breaker trip, got %.4f", got)
 		}
-		assertHealth200(t, ctx, mesh.client, bA.URL()+"/health")
+		assertHealth200(ctx, t, mesh.client, bA.URL()+"/health")
 
 		// Step 3: Send 10 follow-up requests (using previously warmed prompt) -> 0/10 hit node-a, 10/10 succeed on node-b.
 		nodeACountBefore := bA.TotalRequests.Load()
@@ -492,7 +492,7 @@ func TestE2E_ZombieGPUTBTCircuitBreaker(t *testing.T) {
 	})
 }
 
-func assertHealth200(t *testing.T, ctx context.Context, client *http.Client, healthURL string) {
+func assertHealth200(ctx context.Context, t *testing.T, client *http.Client, healthURL string) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
 	if err != nil {

@@ -577,10 +577,10 @@ func TestScraper_LifecycleFreshnessAndCounterReset(t *testing.T) {
 	mut.ScrapedRunning = 99999
 	allCopy["slice-vllm"] = mut
 	delete(allCopy, "slice-404")
-	if check, ok := scraper.Get("slice-vllm"); !ok || check.ScrapedRunning == 99999 {
+	if check, foundVLLM := scraper.Get("slice-vllm"); !foundVLLM || check.ScrapedRunning == 99999 {
 		t.Fatalf("mutating SnapshotAll affected internal store")
 	}
-	if _, ok := scraper.Get("slice-404"); !ok {
+	if _, found404 := scraper.Get("slice-404"); !found404 {
 		t.Fatalf("deleting from SnapshotAll affected internal store")
 	}
 

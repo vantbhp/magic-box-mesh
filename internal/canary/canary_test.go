@@ -678,9 +678,10 @@ func TestCanary_SessionStickinessAndSnapshotIsolation(t *testing.T) {
 				t.Fatalf("session %q oscillated between %s and %s", sessionKey, first.Role, next.Role)
 			}
 		}
-		if first.Role == RoleCanary {
+		switch first.Role {
+		case RoleCanary:
 			seenCanary++
-		} else if first.Role == RoleBaseline {
+		case RoleBaseline:
 			seenBaseline++
 		}
 	}
@@ -818,7 +819,7 @@ func TestCanary_ModesOverridesDrainCapAndStartCancel(t *testing.T) {
 		t.Fatalf("ctrlDrain Close failed: %v", err)
 	}
 
-	// 4) Cancelling parent context passed to Start(ctx) cancels in-flight hung shadow.
+	// 4) Canceling parent context passed to Start(ctx) cancels in-flight hung shadow.
 	startedHung := make(chan struct{})
 	cancelledHung := make(chan struct{})
 	releaseCancelSrv := make(chan struct{})

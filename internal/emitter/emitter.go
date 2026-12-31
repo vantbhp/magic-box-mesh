@@ -160,7 +160,7 @@ func Emit(cfg *planner.MeshConfig, plan *planner.PlanReport, opts EmitOptions) (
 		return allArtifacts[i].RelPath < allArtifacts[j].RelPath
 	})
 
-	if err := os.MkdirAll(cleanOutDir, 0o755); err != nil {
+	if err := os.MkdirAll(cleanOutDir, 0o750); err != nil {
 		return nil, fmt.Errorf("emitter: create output directory %q: %w", cleanOutDir, err)
 	}
 

@@ -335,6 +335,7 @@ func (s *Scraper) ScrapeOnce(ctx context.Context) {
 
 	scrapeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	//nolint:contextcheck // Bridges Scraper Close() lifecycle context to caller scrapeCtx.
 	stopCancel := context.AfterFunc(s.baseCtx, cancel)
 	defer stopCancel()
 

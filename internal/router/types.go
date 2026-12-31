@@ -32,7 +32,7 @@ const (
 	HeaderVendorPinAlias = "X-MBM-Vendor"
 	HeaderCanary         = "X-MagicBox-Canary"
 	HeaderShadow         = canary.ShadowHeaderName
-	HeaderAdminAPIKey    = "X-Admin-API-Key"
+	HeaderAdminAPIKey    = "X-Admin-API-Key" //nolint:gosec // HTTP header name constant, not a credential.
 	HeaderMeshState      = "X-MagicBox-Mesh-State"
 	HeaderSelectedNode   = "X-MagicBox-Node"
 	HeaderSelectedPool   = "X-MagicBox-Pool"
