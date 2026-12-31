@@ -158,7 +158,6 @@ type FSMManager struct {
 	lifecycleMu         sync.Mutex
 	started             bool
 	closed              bool
-	baseCtx             context.Context
 	cancel              context.CancelFunc
 	wg                  sync.WaitGroup
 	closeOnce           sync.Once
@@ -722,15 +721,15 @@ func (m *FSMManager) Start(ctx context.Context) {
 		m.lifecycleMu.Unlock()
 		return
 	}
-	m.baseCtx, m.cancel = context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
 	m.started = true
 
 	if m.enabled && m.activeProbeEnabled && len(m.probeTargets) > 0 {
 		m.activeProberRunning.Store(true)
 		m.wg.Add(1)
-		baseCtx := m.baseCtx
 		m.lifecycleMu.Unlock()
-		go m.probeLoop(baseCtx)
+		go m.probeLoop(runCtx)
 		return
 	}
 	m.lifecycleMu.Unlock()
