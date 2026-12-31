@@ -38,6 +38,7 @@ type SliceMetricsSnapshot struct {
 	ObservedAt       time.Time                `json:"observed_at"`
 	Fresh            bool                     `json:"fresh"`
 	ScrapeOK         bool                     `json:"scrape_ok"`
+	MatchedSeries    int                      `json:"matched_series"`
 	Truncated        bool                     `json:"truncated"`
 	ParseErrors      int64                    `json:"parse_errors"`
 	InvalidFloats    int64                    `json:"invalid_floats"`

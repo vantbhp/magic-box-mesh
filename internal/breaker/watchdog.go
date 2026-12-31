@@ -37,6 +37,7 @@ type sseAnthropicDelta struct {
 }
 
 type sseChoice struct {
+	Index        int             `json:"index"`
 	Text         string          `json:"text"`
 	FinishReason *string         `json:"finish_reason"`
 	Delta        *sseOpenAIDelta `json:"delta"`
@@ -54,7 +55,15 @@ type sseOpenAIDelta struct {
 // ClassifySSELine parses one SSE line without blocking, guaranteeing keepalive comments,
 // blank lines, empty deltas, and role-only frames NEVER advance TTFT->TBT or reset the
 // TBT stall timer. Supports both OpenAI chat/completions and Anthropic /v1/messages SSE.
+// On multi-choice (n > 1) OpenAI streams, partial choice completion does NOT disarm early.
 func ClassifySSELine(line []byte) SSEFrameKind {
+	return ClassifySSELineForStream(line, nil)
+}
+
+// ClassifySSELineForStream classifies one SSE line while optionally tracking whether the
+// current OpenAI stream is multi-choice (n > 1). Once multiChoice becomes true, individual
+// choice finish_reason chunks never disarm early; only explicit [DONE] or message_stop does.
+func ClassifySSELineForStream(line []byte, multiChoice *bool) SSEFrameKind {
 	trimmed := bytes.TrimRight(line, "\r\n")
 	if len(trimmed) == 0 {
 		return SSEFrameIgnore
@@ -122,15 +131,16 @@ func ClassifySSELine(line []byte) SSEFrameKind {
 	}
 
 	hasSemantic := false
-	hasTerminal := false
 	allTerminal := true
+	sawHigherIndex := false
 
 	for i := range payload.Choices {
 		ch := &payload.Choices[i]
+		if ch.Index > 0 {
+			sawHigherIndex = true
+		}
 		choiceTerminal := ch.FinishReason != nil && *ch.FinishReason != ""
-		if choiceTerminal {
-			hasTerminal = true
-		} else {
+		if !choiceTerminal {
 			allTerminal = false
 		}
 
@@ -149,14 +159,48 @@ func ClassifySSELine(line []byte) SSEFrameKind {
 		}
 	}
 
+	isMultiChoice := len(payload.Choices) > 1 || sawHigherIndex
+	if multiChoice != nil {
+		if isMultiChoice {
+			*multiChoice = true
+		}
+		if *multiChoice {
+			// In multi-choice streams (n > 1), individual choice finish_reason chunks
+			// must NOT prematurely disarm the watchdog before explicit [DONE].
+			if len(payload.Choices) > 1 && allTerminal {
+				return SSEFrameTerminal
+			}
+			if hasSemantic {
+				return SSEFrameSemanticToken
+			}
+			return SSEFrameIgnore
+		}
+	}
+
+	// Stateless single-line multi-choice guard:
+	// - Multiple choices in one chunk: terminal ONLY when ALL choices are terminal.
+	// - Single choice with index > 0: indicates n > 1 stream; do NOT disarm before [DONE].
+	if len(payload.Choices) > 1 {
+		if allTerminal {
+			return SSEFrameTerminal
+		}
+		if hasSemantic {
+			return SSEFrameSemanticToken
+		}
+		return SSEFrameIgnore
+	}
+	if sawHigherIndex {
+		if hasSemantic {
+			return SSEFrameSemanticToken
+		}
+		return SSEFrameIgnore
+	}
+
 	if allTerminal {
 		return SSEFrameTerminal
 	}
 	if hasSemantic {
 		return SSEFrameSemanticToken
-	}
-	if hasTerminal {
-		return SSEFrameTerminal
 	}
 	return SSEFrameIgnore
 }
@@ -166,13 +210,14 @@ func ClassifySSELine(line []byte) SSEFrameKind {
 // consume budget; downstream client writes never affect it, and only SSEFrameSemanticToken
 // resets the TBT budget (making keepalive comments unable to mask a zombie GPU).
 type StreamBudgetWatchdog struct {
-	ttftBudget time.Duration
-	tbtBudget  time.Duration
-	phase      StreamPhase
-	remaining  time.Duration
-	disarmed   bool
-	seenToken  bool
-	timedOut   bool
+	ttftBudget  time.Duration
+	tbtBudget   time.Duration
+	phase       StreamPhase
+	remaining   time.Duration
+	disarmed    bool
+	seenToken   bool
+	timedOut    bool
+	multiChoice bool
 }
 
 // NewStreamBudgetWatchdog creates a watchdog starting in PhaseTTFT with the given budgets.
@@ -222,7 +267,7 @@ func (w *StreamBudgetWatchdog) AfterRead(elapsed time.Duration) {
 //   - SSEFrameSemanticToken: transitions PhaseTTFT->PhaseTBT and resets remaining = TBTTimeout.
 //   - SSEFrameTerminal: disarms the watchdog completely (PhaseTerminal).
 func (w *StreamBudgetWatchdog) OnFrame(kind SSEFrameKind) {
-	if w.disarmed {
+	if w.disarmed || w.timedOut {
 		return
 	}
 	switch kind {
@@ -230,20 +275,18 @@ func (w *StreamBudgetWatchdog) OnFrame(kind SSEFrameKind) {
 		w.phase = PhaseTBT
 		w.seenToken = true
 		w.remaining = w.tbtBudget
-		w.timedOut = false
 	case SSEFrameTerminal:
 		w.phase = PhaseTerminal
 		w.disarmed = true
-		w.timedOut = false
 	case SSEFrameIgnore:
 		// Intentionally do not alter remaining budget or phase.
 	}
 }
 
-// OnLine classifies one raw SSE line via ClassifySSELine, feeds the result to OnFrame,
+// OnLine classifies one raw SSE line via ClassifySSELineForStream, feeds the result to OnFrame,
 // and returns the classified SSEFrameKind.
 func (w *StreamBudgetWatchdog) OnLine(line []byte) SSEFrameKind {
-	kind := ClassifySSELine(line)
+	kind := ClassifySSELineForStream(line, &w.multiChoice)
 	w.OnFrame(kind)
 	return kind
 }

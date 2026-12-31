@@ -22,7 +22,7 @@ GO_TEST_STDERR="reports/go_test.stderr.log"
 printf '{"binaries": [], "sha256sums_verified": false, "all_static_verified": false}\n' > "${BINARY_AUDIT_JSON}"
 printf '{"cases": [], "total": 0, "passed": 0, "failed": 0}\n' > "${CLI_E2E_JSON}"
 
-VERSION="${MESH_VERSION:-v0.1.0-gate1}"
+VERSION="${MESH_VERSION:-v0.1.1-gate1}"
 GIT_SHA="${GIT_SHA:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"
 BUILD_DATE="$(python3 - <<'PY'
 import datetime as dt
@@ -154,8 +154,8 @@ raw = sys.argv[1]
 MOD_PREFIX = "github.com/vantbhp/magic-box-mesh/"
 INT_PREFIX = MOD_PREFIX + "internal/"
 LAYER0 = frozenset({"planner", "version", "testutil"})
-LAYER1 = frozenset({"telemetry", "breaker", "canary", "emitter", "doctor"})
-LAYER2 = frozenset({"router"})
+LAYER1 = frozenset({"telemetry", "breaker", "canary", "emitter"})
+LAYER2 = frozenset({"router", "doctor"})
 
 violations = []
 seen_pkgs = set()

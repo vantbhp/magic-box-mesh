@@ -4,6 +4,7 @@ package router
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -26,7 +27,7 @@ const (
 	defaultDownstreamWriteMs   = 15000
 	defaultTTFTTimeoutMs       = 30000
 	defaultTBTTimeoutMs        = 5000
-	defaultPreFirstByteRetries = 2
+	defaultBodyReadTimeout     = 30 * time.Second
 	defaultModelCreatedEpoch   = 1700000000
 )
 
@@ -42,19 +43,11 @@ type proxyStatsCounters struct {
 	rejected413         atomic.Int64
 }
 
-type meshRouter struct {
-	cfg        *planner.MeshConfig
-	metrics    telemetry.MetricsStore
-	breakers   breaker.BreakerController
-	canaries   canary.CanaryController
-	prefix     PrefixIndex
-	httpClient *http.Client
-	transport  *http.Transport
-	clock      func() time.Time
-	randIntN   func(int) int
-	envLookup  func(string) (string, bool)
-
-	// Immutable routing index built during NewRouter.
+// routingSnapshot is an immutable snapshot of the active MeshConfig and all
+// pre-built routing lookup tables. Hot-reload swaps the atomic.Pointer atomically
+// so in-flight SSE streams finish on their original snapshot with zero races.
+type routingSnapshot struct {
+	cfg             *planner.MeshConfig
 	nodesByID       map[string]planner.NodeConfig
 	poolsByID       map[string]planner.PoolConfig
 	modelsByID      map[string]planner.ModelConfig
@@ -65,11 +58,53 @@ type meshRouter struct {
 	sliceAdapters   map[string]planner.TelemetryAdapter
 	allSliceIDs     []string
 	sortedModels    []planner.ModelConfig
-	admissionMu     map[string]*sync.Mutex
+}
+
+type breakerSyncer interface {
+	SyncSlices(
+		cfg planner.CircuitBreakerConfig,
+		sliceIDs []string,
+		targets map[string]breaker.ProbeTarget,
+		topo map[string]breaker.SliceTopology,
+	)
+}
+
+type telemetrySyncer interface {
+	SyncPools(cfg planner.TelemetryConfig, pools []planner.PoolConfig)
+}
+
+type canarySyncer interface {
+	SyncConfig(cfg planner.CanaryConfig)
+}
+
+type meshRouter struct {
+	snap       atomic.Pointer[routingSnapshot]
+	configPath string
+
+	metrics    telemetry.MetricsStore
+	breakers   breaker.BreakerController
+	canaries   canary.CanaryController
+	prefix     PrefixIndex
+	httpClient *http.Client
+	transport  *http.Transport
+	clock      func() time.Time
+	randIntN   func(int) int
+	envLookup  func(string) (string, bool)
+
+	// Per-model admission mutexes preserved across hot-reload snapshots.
+	admissionMapMu sync.RWMutex
+	admissionMu    map[string]*sync.Mutex
+
+	// Optional override for slow-body read deadline (for deterministic unit tests).
+	bodyReadTimeoutOverride time.Duration
+
+	reloadMu    sync.Mutex
+	reloadCount atomic.Int64
 
 	ready    atomic.Bool
 	draining atomic.Bool
 	reqSeq   atomic.Uint64
+	shadowRR atomic.Int32
 	stats    proxyStatsCounters
 
 	dataMux  *http.ServeMux
@@ -93,7 +128,8 @@ func defaultRandIntN(n int) int {
 }
 
 // NewRouter constructs the Layer-2 L7 Router wiring isolated Data/Admin handlers,
-// prefix caching, circuit breaker / canary invalidation hooks, and streaming transport.
+// atomic hot-reloadable routing snapshots, prefix caching, circuit breaker / canary
+// invalidation hooks, and streaming transport.
 func NewRouter(deps Dependencies) (Router, error) {
 	if deps.Config == nil {
 		return nil, ErrNoConfig
@@ -142,7 +178,7 @@ func NewRouter(deps Dependencies) (Router, error) {
 			headerMs = defaultRespHeaderTimeoutMs
 		}
 		tr = &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
+			Proxy: nil,
 			DialContext: (&net.Dialer{
 				Timeout:   time.Duration(connectMs) * time.Millisecond,
 				KeepAlive: 30 * time.Second,
@@ -156,30 +192,24 @@ func NewRouter(deps Dependencies) (Router, error) {
 		}
 	}
 
+	initSnap := buildRoutingSnapshot(cfg)
 	rt := &meshRouter{
-		cfg:        cfg,
-		metrics:    deps.Metrics,
-		breakers:   deps.Breakers,
-		canaries:   deps.Canaries,
-		prefix:     prefixIdx,
-		transport:  tr,
-		httpClient: &http.Client{Transport: tr, CheckRedirect: blockUpstreamRedirects},
-		clock:      clock,
-		randIntN:   randIntN,
-		envLookup:  envLookup,
-
-		nodesByID:       make(map[string]planner.NodeConfig, len(cfg.Nodes)),
-		poolsByID:       make(map[string]planner.PoolConfig, len(cfg.Pools)),
-		modelsByID:      make(map[string]planner.ModelConfig, len(cfg.Models)),
-		aliasToModel:    make(map[string]string),
-		modelCandidates: make(map[string][]Candidate, len(cfg.Models)),
-		poolCandidates:  make(map[string][]Candidate, len(cfg.Pools)),
-		poolSliceIDs:    make(map[string][]string, len(cfg.Pools)),
-		sliceAdapters:   make(map[string]planner.TelemetryAdapter),
-		admissionMu:     make(map[string]*sync.Mutex, len(cfg.Models)),
+		configPath:  strings.TrimSpace(deps.ConfigPath),
+		metrics:     deps.Metrics,
+		breakers:    deps.Breakers,
+		canaries:    deps.Canaries,
+		prefix:      prefixIdx,
+		transport:   tr,
+		httpClient:  &http.Client{Transport: tr, CheckRedirect: blockUpstreamRedirects},
+		clock:       clock,
+		randIntN:    randIntN,
+		envLookup:   envLookup,
+		admissionMu: make(map[string]*sync.Mutex, len(initSnap.modelCandidates)),
 	}
-
-	rt.buildIndexes()
+	for modelID := range initSnap.modelCandidates {
+		rt.admissionMu[modelID] = &sync.Mutex{}
+	}
+	rt.snap.Store(initSnap)
 
 	// TRAP-06 & TRAP-07: Wire O(1) generation invalidation on circuit breaker trip and canary rollback.
 	if rt.breakers != nil && rt.prefix != nil {
@@ -189,7 +219,11 @@ func NewRouter(deps Dependencies) (Router, error) {
 	}
 	if rt.canaries != nil && rt.prefix != nil {
 		rt.canaries.SetOnRollback(func(_, canaryPoolID, _ string) {
-			for _, sid := range rt.poolSliceIDs[canaryPoolID] {
+			curSnap := rt.snap.Load()
+			if curSnap == nil {
+				return
+			}
+			for _, sid := range curSnap.poolSliceIDs[canaryPoolID] {
 				rt.prefix.BumpSliceGeneration(sid)
 			}
 		})
@@ -201,76 +235,139 @@ func NewRouter(deps Dependencies) (Router, error) {
 	return rt, nil
 }
 
-func (rt *meshRouter) buildIndexes() {
-	for _, n := range rt.cfg.Nodes {
-		rt.nodesByID[n.NodeID] = n
+func buildRoutingSnapshot(cfg *planner.MeshConfig) *routingSnapshot {
+	snap := &routingSnapshot{
+		cfg:             cfg,
+		nodesByID:       make(map[string]planner.NodeConfig, len(cfg.Nodes)),
+		poolsByID:       make(map[string]planner.PoolConfig, len(cfg.Pools)),
+		modelsByID:      make(map[string]planner.ModelConfig, len(cfg.Models)),
+		aliasToModel:    make(map[string]string),
+		modelCandidates: make(map[string][]Candidate, len(cfg.Models)),
+		poolCandidates:  make(map[string][]Candidate, len(cfg.Pools)),
+		poolSliceIDs:    make(map[string][]string, len(cfg.Pools)),
+		sliceAdapters:   make(map[string]planner.TelemetryAdapter),
+	}
+
+	for _, n := range cfg.Nodes {
+		snap.nodesByID[n.NodeID] = n
 	}
 
 	seenSlices := make(map[string]bool)
-	for _, p := range rt.cfg.Pools {
-		rt.poolsByID[p.PoolID] = p
+	for _, p := range cfg.Pools {
+		snap.poolsByID[p.PoolID] = p
 		cands := make([]Candidate, 0, len(p.Slices))
 		sids := make([]string, 0, len(p.Slices))
 		for _, sl := range p.Slices {
-			node := rt.nodesByID[sl.NodeID]
+			node := snap.nodesByID[sl.NodeID]
 			cands = append(cands, Candidate{
 				Pool:  p,
 				Slice: sl,
 				Node:  node,
 			})
 			sids = append(sids, sl.SliceID)
-			rt.sliceAdapters[sl.SliceID] = sl.TelemetryAdapter
+			snap.sliceAdapters[sl.SliceID] = sl.TelemetryAdapter
 			if !seenSlices[sl.SliceID] {
 				seenSlices[sl.SliceID] = true
-				rt.allSliceIDs = append(rt.allSliceIDs, sl.SliceID)
+				snap.allSliceIDs = append(snap.allSliceIDs, sl.SliceID)
 			}
 		}
-		rt.poolCandidates[p.PoolID] = cands
-		rt.poolSliceIDs[p.PoolID] = sids
+		snap.poolCandidates[p.PoolID] = cands
+		snap.poolSliceIDs[p.PoolID] = sids
 	}
 
-	for _, m := range rt.cfg.Models {
-		rt.modelsByID[m.ModelID] = m
-		rt.aliasToModel[m.ModelID] = m.ModelID
+	for _, m := range cfg.Models {
+		snap.modelsByID[m.ModelID] = m
+		snap.aliasToModel[m.ModelID] = m.ModelID
 		for _, alias := range m.Aliases {
 			if alias != "" {
-				rt.aliasToModel[alias] = m.ModelID
+				snap.aliasToModel[alias] = m.ModelID
 			}
 		}
 		var cands []Candidate
 		for _, pid := range m.PoolIDs {
-			cands = append(cands, rt.poolCandidates[pid]...)
+			cands = append(cands, snap.poolCandidates[pid]...)
 		}
-		rt.modelCandidates[m.ModelID] = cands
-		rt.admissionMu[m.ModelID] = &sync.Mutex{}
+		snap.modelCandidates[m.ModelID] = cands
 	}
 
 	// Support minimal configs where pools declare model_id without a separate models[] entry.
-	for _, p := range rt.cfg.Pools {
+	for _, p := range cfg.Pools {
 		if p.ModelID == "" {
 			continue
 		}
-		if _, exists := rt.modelsByID[p.ModelID]; exists {
+		if _, exists := snap.modelsByID[p.ModelID]; exists {
 			continue
 		}
-		rt.modelCandidates[p.ModelID] = append(rt.modelCandidates[p.ModelID], rt.poolCandidates[p.PoolID]...)
-		rt.aliasToModel[p.ModelID] = p.ModelID
-		if _, hasMu := rt.admissionMu[p.ModelID]; !hasMu {
-			rt.admissionMu[p.ModelID] = &sync.Mutex{}
-		}
+		snap.modelCandidates[p.ModelID] = append(snap.modelCandidates[p.ModelID], snap.poolCandidates[p.PoolID]...)
+		snap.aliasToModel[p.ModelID] = p.ModelID
 	}
 
-	if len(rt.cfg.Models) > 0 {
-		rt.sortedModels = make([]planner.ModelConfig, len(rt.cfg.Models))
-		copy(rt.sortedModels, rt.cfg.Models)
+	if len(cfg.Models) > 0 {
+		snap.sortedModels = make([]planner.ModelConfig, len(cfg.Models))
+		copy(snap.sortedModels, cfg.Models)
 	} else {
-		for modelID := range rt.modelCandidates {
-			rt.sortedModels = append(rt.sortedModels, planner.ModelConfig{ModelID: modelID})
+		for modelID := range snap.modelCandidates {
+			snap.sortedModels = append(snap.sortedModels, planner.ModelConfig{ModelID: modelID})
 		}
 	}
-	slices.SortFunc(rt.sortedModels, func(a, b planner.ModelConfig) int {
+	slices.SortFunc(snap.sortedModels, func(a, b planner.ModelConfig) int {
 		return strings.Compare(a.ModelID, b.ModelID)
 	})
+
+	return snap
+}
+
+// Reload validates newCfg completely and atomically swaps the active routing snapshot
+// without interrupting in-flight SSE streams. Invalid configs are rejected untouched.
+func (rt *meshRouter) Reload(newCfg *planner.MeshConfig) error {
+	if newCfg == nil {
+		return ErrNoConfig
+	}
+
+	violations := planner.Validate(newCfg)
+	var errMsgs []string
+	for _, v := range violations {
+		if v.Severity == planner.SeverityError {
+			errMsgs = append(errMsgs, fmt.Sprintf("%s [%s]: %s", v.Code, v.Scope, v.Message))
+		}
+	}
+	if len(errMsgs) > 0 {
+		return fmt.Errorf("reload rejected (%d validation error(s)): %s", len(errMsgs), strings.Join(errMsgs, "; "))
+	}
+
+	rt.reloadMu.Lock()
+	defer rt.reloadMu.Unlock()
+
+	newSnap := buildRoutingSnapshot(newCfg)
+
+	// Ensure per-model admission mutexes exist before publishing newSnap.
+	rt.admissionMapMu.Lock()
+	for modelID := range newSnap.modelCandidates {
+		if _, exists := rt.admissionMu[modelID]; !exists {
+			rt.admissionMu[modelID] = &sync.Mutex{}
+		}
+	}
+	rt.admissionMapMu.Unlock()
+
+	// Synchronize Layer-1 collaborators for any newly added slices/experiments before swap.
+	if syncer, ok := rt.breakers.(breakerSyncer); ok {
+		var targets map[string]breaker.ProbeTarget
+		if newCfg.CircuitBreaker.HalfOpenProbe.Enabled == nil || *newCfg.CircuitBreaker.HalfOpenProbe.Enabled {
+			targets = breaker.ProbeTargetsFromConfig(newCfg)
+		}
+		topo := breaker.SliceTopologyFromPools(newCfg.Pools)
+		syncer.SyncSlices(newCfg.CircuitBreaker, newSnap.allSliceIDs, targets, topo)
+	}
+	if syncer, ok := rt.metrics.(telemetrySyncer); ok {
+		syncer.SyncPools(newCfg.Telemetry, newCfg.Pools)
+	}
+	if syncer, ok := rt.canaries.(canarySyncer); ok {
+		syncer.SyncConfig(newCfg.Canary)
+	}
+
+	rt.snap.Store(newSnap)
+	rt.reloadCount.Add(1)
+	return nil
 }
 
 func (rt *meshRouter) buildDataMux() *http.ServeMux {
@@ -280,18 +377,66 @@ func (rt *meshRouter) buildDataMux() *http.ServeMux {
 	mux.HandleFunc("GET /healthz", rt.handleHealthz)
 	mux.HandleFunc("GET /readyz", rt.handleReadyz)
 	mux.HandleFunc("GET /v1/models", rt.handleModels)
+	mux.HandleFunc("GET /v1/models/{id}", rt.handleModelByID)
 	mux.HandleFunc("POST /v1/chat/completions", rt.handleInference("chat"))
 	mux.HandleFunc("POST /v1/completions", rt.handleInference("comp"))
 	mux.HandleFunc("POST /v1/embeddings", rt.handleInference("embed"))
 	mux.HandleFunc("POST /v1/messages", rt.handleInference("messages"))
+	mux.HandleFunc("POST /v1/messages/count_tokens", rt.handleInference("messages_count_tokens"))
 	return mux
 }
 
+func (rt *meshRouter) modelHealthInfo(snap *routingSnapshot, modelID string) (healthy bool, status string) {
+	cands := snap.modelCandidates[modelID]
+	if len(cands) == 0 {
+		return false, "unavailable"
+	}
+	if rt.breakers == nil {
+		return true, "available"
+	}
+	healthySlices := 0
+	for _, c := range cands {
+		st, ok := rt.breakers.Status(c.Slice.SliceID)
+		if !ok || st.State == breaker.StateClosed || st.State == breaker.StateHalfOpen {
+			healthySlices++
+		}
+	}
+	if healthySlices == 0 {
+		return false, "unavailable"
+	}
+	if healthySlices < len(cands) {
+		return true, "degraded"
+	}
+	return true, "available"
+}
+
+func (rt *meshRouter) buildModelObject(snap *routingSnapshot, m planner.ModelConfig) map[string]any {
+	healthy, status := rt.modelHealthInfo(snap, m.ModelID)
+	aliases := m.Aliases
+	if aliases == nil {
+		aliases = []string{}
+	}
+	obj := map[string]any{
+		"id":       m.ModelID,
+		"object":   "model",
+		"created":  defaultModelCreatedEpoch,
+		"owned_by": "magic-box-mesh",
+		"aliases":  aliases,
+		"healthy":  healthy,
+		"status":   status,
+	}
+	if len(m.APIProtocols) > 0 {
+		obj["api_protocols"] = m.APIProtocols
+	}
+	return obj
+}
+
 func (rt *meshRouter) handleModels(w http.ResponseWriter, r *http.Request) {
-	if !rt.authorizeDataPlane(w, r) {
+	snap := rt.snap.Load()
+	if !rt.authorizeDataPlaneWithSnap(w, r, snap) {
 		return
 	}
-	opState := rt.OperationalState()
+	opState := rt.operationalStateWithSnap(snap)
 	if opState == OpStateLoading || opState == OpStateDraining || opState == OpStateEmpty {
 		rt.stats.rejected503.Add(1)
 		w.Header().Set("Retry-After", "2")
@@ -301,20 +446,53 @@ func (rt *meshRouter) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	items := make([]map[string]any, 0, len(rt.sortedModels))
-	for _, m := range rt.sortedModels {
-		items = append(items, map[string]any{
-			"id":       m.ModelID,
-			"object":   "model",
-			"created":  defaultModelCreatedEpoch,
-			"owned_by": "magic-box-mesh",
-		})
+	availableOnly := strings.EqualFold(r.URL.Query().Get("available_only"), "true") ||
+		r.URL.Query().Get("available_only") == "1"
+
+	items := make([]map[string]any, 0, len(snap.sortedModels))
+	for _, m := range snap.sortedModels {
+		healthy, _ := rt.modelHealthInfo(snap, m.ModelID)
+		if availableOnly && !healthy {
+			continue
+		}
+		items = append(items, rt.buildModelObject(snap, m))
 	}
 	w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
 	writeJSONResponse(w, http.StatusOK, map[string]any{
 		"object": "list",
 		"data":   items,
 	})
+}
+
+func (rt *meshRouter) handleModelByID(w http.ResponseWriter, r *http.Request) {
+	snap := rt.snap.Load()
+	if !rt.authorizeDataPlaneWithSnap(w, r, snap) {
+		return
+	}
+	opState := rt.operationalStateWithSnap(snap)
+	if opState == OpStateLoading || opState == OpStateDraining || opState == OpStateEmpty {
+		rt.stats.rejected503.Add(1)
+		w.Header().Set("Retry-After", "2")
+		w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "mesh_not_ready",
+			"mesh router is not ready to serve requests")
+		return
+	}
+
+	reqID := strings.TrimSpace(r.PathValue("id"))
+	logicalID, ok := snap.aliasToModel[reqID]
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "invalid_request_error", "model_not_found",
+			fmt.Sprintf("model %q is not configured in this mesh", reqID))
+		return
+	}
+
+	m, exists := snap.modelsByID[logicalID]
+	if !exists {
+		m = planner.ModelConfig{ModelID: logicalID}
+	}
+	w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+	writeJSONResponse(w, http.StatusOK, rt.buildModelObject(snap, m))
 }
 
 func (rt *meshRouter) DataHandler() http.Handler {
@@ -338,23 +516,27 @@ func (rt *meshRouter) IsDraining() bool {
 }
 
 func (rt *meshRouter) OperationalState() OperationalState {
+	return rt.operationalStateWithSnap(rt.snap.Load())
+}
+
+func (rt *meshRouter) operationalStateWithSnap(snap *routingSnapshot) OperationalState {
 	if rt.draining.Load() {
 		return OpStateDraining
 	}
 	if !rt.ready.Load() {
 		return OpStateLoading
 	}
-	if len(rt.allSliceIDs) == 0 {
+	if snap == nil || len(snap.allSliceIDs) == 0 {
 		return OpStateEmpty
 	}
 
 	now := rt.clock()
-	telemetryEnabled := rt.cfg.Telemetry.Enabled == nil || *rt.cfg.Telemetry.Enabled
+	telemetryEnabled := snap.cfg.Telemetry.Enabled == nil || *snap.cfg.Telemetry.Enabled
 
 	eligible := 0
 	degraded := false
 
-	for _, sid := range rt.allSliceIDs {
+	for _, sid := range snap.allSliceIDs {
 		if rt.breakers != nil {
 			if st, ok := rt.breakers.Status(sid); ok {
 				switch st.State {
@@ -376,7 +558,7 @@ func (rt *meshRouter) OperationalState() OperationalState {
 		}
 
 		if rt.metrics != nil && telemetryEnabled {
-			adapter := rt.sliceAdapters[sid]
+			adapter := snap.sliceAdapters[sid]
 			if adapter != "" && adapter != planner.AdapterPassiveOnly {
 				if !rt.metrics.IsFresh(sid, now) {
 					degraded = true
@@ -445,35 +627,46 @@ func (rt *meshRouter) Close() error {
 	return closeErr
 }
 
-func (rt *meshRouter) resolveModelCandidates(reqModel string) (string, []Candidate, bool) {
-	logicalID, ok := rt.aliasToModel[reqModel]
+func (snap *routingSnapshot) resolveModelCandidates(reqModel string) (string, []Candidate, bool) {
+	logicalID, ok := snap.aliasToModel[reqModel]
 	if !ok {
 		return "", nil, false
 	}
-	cands, ok := rt.modelCandidates[logicalID]
+	cands, ok := snap.modelCandidates[logicalID]
 	return logicalID, cands, ok
 }
 
 func (rt *meshRouter) modelAdmissionMutex(logicalModelID string) *sync.Mutex {
-	if mu, ok := rt.admissionMu[logicalModelID]; ok {
+	rt.admissionMapMu.RLock()
+	mu, ok := rt.admissionMu[logicalModelID]
+	rt.admissionMapMu.RUnlock()
+	if ok {
 		return mu
 	}
-	return &sync.Mutex{}
+
+	rt.admissionMapMu.Lock()
+	mu, ok = rt.admissionMu[logicalModelID]
+	if !ok {
+		mu = &sync.Mutex{}
+		rt.admissionMu[logicalModelID] = mu
+	}
+	rt.admissionMapMu.Unlock()
+	return mu
 }
 
-func (rt *meshRouter) resolveWeights(logicalModelID, slaHeader string) planner.ScoreWeights {
+func (snap *routingSnapshot) resolveWeights(logicalModelID, slaHeader string) planner.ScoreWeights {
 	tier := normalizeSLATier(slaHeader)
 	if tier == "" {
-		if m, ok := rt.modelsByID[logicalModelID]; ok {
+		if m, ok := snap.modelsByID[logicalModelID]; ok {
 			tier = m.DefaultSLATier
 		}
 	}
-	if tier != "" && rt.cfg.Routing.SLATierWeightOverrides != nil {
-		if override, ok := rt.cfg.Routing.SLATierWeightOverrides[tier]; ok {
+	if tier != "" && snap.cfg.Routing.SLATierWeightOverrides != nil {
+		if override, ok := snap.cfg.Routing.SLATierWeightOverrides[tier]; ok {
 			return override
 		}
 	}
-	return rt.cfg.Routing.Weights
+	return snap.cfg.Routing.Weights
 }
 
 func normalizeSLATier(raw string) planner.SLATier {
@@ -489,8 +682,8 @@ func normalizeSLATier(raw string) planner.SLATier {
 	}
 }
 
-func (rt *meshRouter) requestedVendorPin(r *http.Request) (planner.Vendor, bool) {
-	headerName := rt.cfg.Routing.VendorPinHeader
+func (snap *routingSnapshot) requestedVendorPin(r *http.Request) (planner.Vendor, bool) {
+	headerName := snap.cfg.Routing.VendorPinHeader
 	if headerName == "" {
 		headerName = HeaderVendorPin
 	}
@@ -521,51 +714,70 @@ func normalizeVendorHeader(raw string) planner.Vendor {
 	}
 }
 
-func (rt *meshRouter) stickySessionHeader() string {
-	if rt.cfg.Routing.StickySessionHeader != "" {
-		return rt.cfg.Routing.StickySessionHeader
+func (snap *routingSnapshot) stickySessionHeader() string {
+	if snap.cfg.Routing.StickySessionHeader != "" {
+		return snap.cfg.Routing.StickySessionHeader
 	}
 	return HeaderSessionID
 }
 
-func (rt *meshRouter) canaryOverrideHeader() string {
-	if rt.cfg.Canary.HeaderOverride != "" {
-		return rt.cfg.Canary.HeaderOverride
+func (snap *routingSnapshot) canaryOverrideHeader() string {
+	if snap.cfg.Canary.HeaderOverride != "" {
+		return snap.cfg.Canary.HeaderOverride
 	}
 	return HeaderCanary
 }
 
-func (rt *meshRouter) maxBodyBytes() int64 {
-	if rt.cfg.Routing.MaxRequestBodyBytes > 0 {
-		return rt.cfg.Routing.MaxRequestBodyBytes
+func (snap *routingSnapshot) maxBodyBytes() int64 {
+	if snap.cfg.Routing.MaxRequestBodyBytes > 0 {
+		return snap.cfg.Routing.MaxRequestBodyBytes
 	}
 	return planner.DefaultMaxBodyBytes
 }
 
-func (rt *meshRouter) maxPreFirstByteRetries() int {
-	if rt.cfg.Routing.MaxPreFirstByteRetries > 0 {
-		return rt.cfg.Routing.MaxPreFirstByteRetries
+func (snap *routingSnapshot) maxPreFirstByteRetries() int {
+	n := snap.cfg.Routing.EffectiveMaxPreFirstByteRetries()
+	if n < 0 {
+		return 0
 	}
-	return defaultPreFirstByteRetries
+	return n
 }
 
-func (rt *meshRouter) ttftTimeout() time.Duration {
-	if rt.cfg.CircuitBreaker.TTFTTimeoutMs > 0 {
-		return time.Duration(rt.cfg.CircuitBreaker.TTFTTimeoutMs) * time.Millisecond
+func (snap *routingSnapshot) epsilonTieBand() float64 {
+	return snap.cfg.Routing.Normalization.EffectiveEpsilonTieBand()
+}
+
+func (snap *routingSnapshot) allowCrossVendorL7Fallback() bool {
+	if snap.cfg.Routing.AllowCrossVendorL7Fallback == nil {
+		return true
+	}
+	return *snap.cfg.Routing.AllowCrossVendorL7Fallback
+}
+
+func (snap *routingSnapshot) ttftTimeout() time.Duration {
+	if snap.cfg.CircuitBreaker.TTFTTimeoutMs > 0 {
+		return time.Duration(snap.cfg.CircuitBreaker.TTFTTimeoutMs) * time.Millisecond
 	}
 	return time.Duration(defaultTTFTTimeoutMs) * time.Millisecond
 }
 
-func (rt *meshRouter) tbtTimeout() time.Duration {
-	if rt.cfg.CircuitBreaker.MaxTBTStallMs > 0 {
-		return time.Duration(rt.cfg.CircuitBreaker.MaxTBTStallMs) * time.Millisecond
+func (snap *routingSnapshot) tbtTimeout() time.Duration {
+	if snap.cfg.CircuitBreaker.MaxTBTStallMs > 0 {
+		return time.Duration(snap.cfg.CircuitBreaker.MaxTBTStallMs) * time.Millisecond
 	}
 	return time.Duration(defaultTBTTimeoutMs) * time.Millisecond
 }
 
-func (rt *meshRouter) downstreamWriteTimeout() time.Duration {
-	if rt.cfg.Routing.DownstreamWriteTimeoutMs > 0 {
-		return time.Duration(rt.cfg.Routing.DownstreamWriteTimeoutMs) * time.Millisecond
+func (snap *routingSnapshot) downstreamWriteTimeout() time.Duration {
+	if snap.cfg.Routing.DownstreamWriteTimeoutMs > 0 {
+		return time.Duration(snap.cfg.Routing.DownstreamWriteTimeoutMs) * time.Millisecond
 	}
 	return time.Duration(defaultDownstreamWriteMs) * time.Millisecond
+}
+
+func (rt *meshRouter) bodyReadTimeout() time.Duration {
+	if rt.bodyReadTimeoutOverride > 0 {
+		return rt.bodyReadTimeoutOverride
+	}
+	return defaultBodyReadTimeout
 }

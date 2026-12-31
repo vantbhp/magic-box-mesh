@@ -741,7 +741,7 @@ func TestRouter_NoRetryAfterCommit(t *testing.T) {
 	defer backB.Close()
 
 	cfg := makeSimpleTwoSliceMesh(backA.URL(), backB.URL())
-	cfg.Routing.Normalization.EpsilonTieBand = 0.0 // Deterministic selection of slice-a (priority 10)
+	cfg.Routing.Normalization.EpsilonTieBand = planner.Float64Ptr(0.0) // Deterministic selection of slice-a (priority 10)
 	rt, err := NewRouter(Dependencies{
 		Config:     cfg,
 		PrefixSeed: []byte("no-retry-commit"),
@@ -810,7 +810,7 @@ func TestRouter_SafePreCommitRetryOnKeepaliveOnlyStall(t *testing.T) {
 	defer backB.Close()
 
 	cfg := makeSimpleTwoSliceMesh(backA.URL(), backB.URL())
-	cfg.Routing.Normalization.EpsilonTieBand = 0.0
+	cfg.Routing.Normalization.EpsilonTieBand = planner.Float64Ptr(0.0)
 	cfg.CircuitBreaker.TTFTTimeoutMs = 120
 	cfg.CircuitBreaker.MaxTBTStallMs = 120
 
@@ -884,7 +884,7 @@ func TestRouter_UpstreamModelRewriteAcrossRetries(t *testing.T) {
 	defer backB.Close()
 
 	cfg := makeSimpleTwoSliceMesh(backA.URL(), backB.URL())
-	cfg.Routing.Normalization.EpsilonTieBand = 0.0
+	cfg.Routing.Normalization.EpsilonTieBand = planner.Float64Ptr(0.0)
 	cfg.Models[0].ModelID = "flamo-deepseek-v4-750b"
 	cfg.Pools[0].ModelID = "flamo-deepseek-v4-750b"
 	cfg.Pools[0].UpstreamModelID = "engram-750b"
@@ -1153,17 +1153,41 @@ func TestRouter_AdminAPIKeyConstantTimeAuthAndPlaneIsolation(t *testing.T) {
 		t.Fatalf("expected 200 on /v1/models with valid bearer token, got %d", respGoodAuth.StatusCode)
 	}
 
-	// Read-only admin endpoints remain accessible without admin API key.
-	for _, p := range []string{"/healthz", "/readyz", "/metrics", "/admin/v1/state"} {
+	// Health/readiness probes remain accessible without admin API key.
+	for _, p := range []string{"/healthz", "/readyz"} {
 		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, adminSrv.URL+p, nil)
 		resp, reqErr := http.DefaultClient.Do(req)
 		if reqErr != nil {
 			t.Fatalf("GET %s failed: %v", p, reqErr)
 		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 on admin probe %s, got %d", p, resp.StatusCode)
+		}
+	}
+
+	// Admin observability endpoints (/metrics, /admin/v1/state) MUST enforce requireAdminAuth when configured.
+	for _, p := range []string{"/metrics", "/admin/v1/state"} {
+		reqUnauth, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, adminSrv.URL+p, nil)
+		respUnauth, reqErr := http.DefaultClient.Do(reqUnauth)
+		if reqErr != nil {
+			t.Fatalf("GET %s without auth failed: %v", p, reqErr)
+		}
+		_ = respUnauth.Body.Close()
+		if respUnauth.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on guarded admin %s without key, got %d", p, respUnauth.StatusCode)
+		}
+
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, adminSrv.URL+p, nil)
+		req.Header.Set(HeaderAdminAPIKey, "admin-secret-value-alpha-01")
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			t.Fatalf("GET %s with auth failed: %v", p, reqErr)
+		}
 		rawBody, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("expected 200 on read-only admin %s, got %d", p, resp.StatusCode)
+			t.Fatalf("expected 200 on guarded admin %s with valid key, got %d", p, resp.StatusCode)
 		}
 		if p == "/admin/v1/state" {
 			var stResp adminStateResponse

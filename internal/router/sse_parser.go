@@ -178,6 +178,7 @@ type SSEEventClassifier struct {
 	dataBuf       []byte
 	dataLines     int
 	eventDecided  bool
+	multiChoice   bool
 }
 
 // NewSSEEventClassifier constructs an SSEEventClassifier bounded at maxEventBytes.
@@ -196,13 +197,13 @@ func (c *SSEEventClassifier) ClassifyLine(line []byte) breaker.SSEFrameKind {
 	if len(line) == 0 {
 		var assembledKind breaker.SSEFrameKind
 		if !c.eventDecided && c.dataLines >= 2 && len(c.dataBuf) > 0 {
-			assembledKind = breaker.ClassifySSELine(c.dataBuf)
+			assembledKind = breaker.ClassifySSELineForStream(c.dataBuf, &c.multiChoice)
 		}
 		c.resetEvent()
 		return assembledKind
 	}
 
-	kind := breaker.ClassifySSELine(line)
+	kind := breaker.ClassifySSELineForStream(line, &c.multiChoice)
 	if kind != breaker.SSEFrameIgnore {
 		c.eventDecided = true
 		c.clearDataBuf()

@@ -510,8 +510,8 @@ func TestBreaker_HalfOpenSingleFlightAndIdempotentRelease(t *testing.T) {
 		rel()
 	}
 	st, _ = mgr.Status("slice-a")
-	if st.State != StateClosed || st.TripCount != 0 || st.ConsecutiveZombies != 0 {
-		t.Fatalf("expected full CLOSED recovery with reset TripCount, got %+v", st)
+	if st.State != StateClosed || st.ConsecutiveTrips != 0 || st.TripCount != 5 || st.ConsecutiveZombies != 0 {
+		t.Fatalf("expected full CLOSED recovery with reset ConsecutiveTrips=0 and monotonic TripCount=5, got %+v", st)
 	}
 
 	// Trip again to prove backoff reset back to base 15s.

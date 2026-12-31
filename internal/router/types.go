@@ -39,6 +39,7 @@ const (
 	HeaderSelectedSlice  = "X-MagicBox-Slice"
 	HeaderSelectedVendor = "X-MagicBox-Vendor"
 	HeaderSLATier        = "X-MagicBox-SLA"
+	HeaderServingRole    = "X-MagicBox-Serving-Role"
 	HeaderCanaryRole     = "X-MagicBox-Canary-Role"
 )
 
@@ -106,9 +107,10 @@ type ProxyStats struct {
 
 // Router serves the physically isolated Data Plane and Admin Plane HTTP handlers.
 type Router interface {
-	DataHandler() http.Handler  // /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/messages, /healthz, /readyz
-	AdminHandler() http.Handler // /healthz, /readyz, /metrics, /admin/v1/state, /admin/v1/drain, /admin/v1/breaker/*, /admin/v1/canary/*
+	DataHandler() http.Handler  // /v1/models, /v1/models/{id}, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/messages, /v1/messages/count_tokens, /healthz, /readyz
+	AdminHandler() http.Handler // /healthz, /readyz, /metrics, /admin/v1/state, /admin/v1/drain, /admin/v1/reload, /admin/v1/breaker/*, /admin/v1/canary/*
 	MarkReady()
+	Reload(newCfg *planner.MeshConfig) error
 	OperationalState() OperationalState
 	Start(ctx context.Context)
 	BeginDrain()
@@ -120,6 +122,7 @@ type Router interface {
 // Dependencies wires Layer-0/Layer-1 collaborators and optional test hooks into NewRouter.
 type Dependencies struct {
 	Config     *planner.MeshConfig
+	ConfigPath string // Optional: mesh.yaml path used by POST /admin/v1/reload with empty body
 	Metrics    telemetry.MetricsStore
 	Breakers   breaker.BreakerController
 	Canaries   canary.CanaryController

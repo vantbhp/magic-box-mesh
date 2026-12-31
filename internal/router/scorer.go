@@ -162,17 +162,27 @@ func ScoreCandidates(
 		}
 	}
 
-	// Pool-relative cost normalization across eligible candidates.
+	// Cost normalization:
+	// 1. When CostUSDHrBounds (MaxUSDHr > MinUSDHr) is configured and a node specifies
+	//    HourlyUSD, normalize directly via clamp01((HourlyUSD - MinUSDHr)/(MaxUSDHr - MinUSDHr)).
+	// 2. Otherwise use pool-relative normalization across eligible candidates.
+	boundsValid := norm.CostUSDHrBounds != nil &&
+		isFinite(norm.CostUSDHrBounds.MinUSDHr) &&
+		isFinite(norm.CostUSDHrBounds.MaxUSDHr) &&
+		norm.CostUSDHrBounds.MaxUSDHr > norm.CostUSDHrBounds.MinUSDHr
+
 	useHourlyUSD := true
-	for _, ct := range eligible {
-		if ct.cand.Node.Cost.HourlyUSD == nil {
-			useHourlyUSD = false
-			break
-		}
-		v := *ct.cand.Node.Cost.HourlyUSD
-		if !isFinite(v) || v <= 0 {
-			useHourlyUSD = false
-			break
+	if !boundsValid {
+		for _, ct := range eligible {
+			if ct.cand.Node.Cost.HourlyUSD == nil {
+				useHourlyUSD = false
+				break
+			}
+			v := *ct.cand.Node.Cost.HourlyUSD
+			if !isFinite(v) || v <= 0 {
+				useHourlyUSD = false
+				break
+			}
 		}
 	}
 
@@ -180,19 +190,21 @@ func ScoreCandidates(
 	cMin := math.Inf(1)
 	cMax := math.Inf(-1)
 
-	for i, ct := range eligible {
-		var rc float64
-		if useHourlyUSD {
-			rc = *ct.cand.Node.Cost.HourlyUSD
-		} else {
-			rc = lookupCostTierScore(ct.cand, norm.CostTierScores)
-		}
-		rawCosts[i] = rc
-		if rc < cMin {
-			cMin = rc
-		}
-		if rc > cMax {
-			cMax = rc
+	if !boundsValid {
+		for i, ct := range eligible {
+			var rc float64
+			if useHourlyUSD {
+				rc = *ct.cand.Node.Cost.HourlyUSD
+			} else {
+				rc = lookupCostTierScore(ct.cand, norm.CostTierScores)
+			}
+			rawCosts[i] = rc
+			if rc < cMin {
+				cMin = rc
+			}
+			if rc > cMax {
+				cMax = rc
+			}
 		}
 	}
 
@@ -221,7 +233,14 @@ func ScoreCandidates(
 		normQueueDepth := math.Max(baseQueue, uRamp)
 
 		normCost := 0.0
-		if isFinite(costSpan) && costSpan > costSpanEpsilon {
+		if boundsValid {
+			if ct.cand.Node.Cost.HourlyUSD != nil && isFinite(*ct.cand.Node.Cost.HourlyUSD) && *ct.cand.Node.Cost.HourlyUSD >= 0 {
+				b := norm.CostUSDHrBounds
+				normCost = clamp01((*ct.cand.Node.Cost.HourlyUSD - b.MinUSDHr) / (b.MaxUSDHr - b.MinUSDHr))
+			} else {
+				normCost = clamp01(lookupCostTierScore(ct.cand, norm.CostTierScores))
+			}
+		} else if isFinite(costSpan) && costSpan > costSpanEpsilon {
 			normCost = clamp01((rawCosts[i] - cMin) / costSpan)
 		}
 
@@ -262,8 +281,19 @@ func compareScoredDescending(a, b ScoredCandidate) int {
 	if c := cmp.Compare(a.Candidate.Pool.Priority, b.Candidate.Pool.Priority); c != 0 {
 		return c
 	}
+	// Quinary: higher Slice.Weight first.
+	if c := cmp.Compare(effectiveSliceWeight(b.Candidate.Slice), effectiveSliceWeight(a.Candidate.Slice)); c != 0 {
+		return c
+	}
 	// Deterministic final tie-breaker.
 	return cmp.Compare(a.Candidate.Slice.SliceID, b.Candidate.Slice.SliceID)
+}
+
+func effectiveSliceWeight(sl planner.SliceConfig) int {
+	if sl.Weight > 0 {
+		return sl.Weight
+	}
+	return 1
 }
 
 func sortByAlgorithm(scored []ScoredCandidate, algorithm string) {
@@ -285,9 +315,12 @@ func sortByAlgorithm(scored []ScoredCandidate, algorithm string) {
 	}
 }
 
-// selectFromScored picks one candidate from a descending-sorted ScoredCandidate list
-// using the epsilon-tie band and Power-of-Two Choices (P2C) tie-breaking (TRAP-04).
-func selectFromScored(scored []ScoredCandidate, epsilon float64, randIntN func(int) int) int {
+// selectFromScored picks one candidate from a sorted ScoredCandidate list using an
+// algorithm-aware epsilon-tie band and Power-of-Two Choices (P2C) tie-breaking (TRAP-04).
+// - composite_kv_queue_cost: band includes candidates with sMax - Score <= epsilon.
+// - lowest_cost_first: band includes only candidates tying on NormCostTier (<= 1e-9) AND within epsilon on Score.
+// - strict_priority: band includes only candidates sharing Pool.Priority AND within epsilon on Score.
+func selectFromScored(scored []ScoredCandidate, algorithm string, epsilon float64, randIntN func(int) int) int {
 	if len(scored) <= 1 {
 		return 0
 	}
@@ -295,10 +328,22 @@ func selectFromScored(scored []ScoredCandidate, epsilon float64, randIntN func(i
 		epsilon = defaultEpsilonBand
 	}
 
-	sMax := scored[0].Score
+	top := scored[0]
 	bandLen := 1
 	for bandLen < len(scored) {
-		if sMax-scored[bandLen].Score <= epsilon {
+		cand := scored[bandLen]
+		inBand := false
+		switch algorithm {
+		case "lowest_cost_first":
+			inBand = math.Abs(cand.NormCostTier-top.NormCostTier) <= costSpanEpsilon &&
+				top.Score-cand.Score <= epsilon
+		case "strict_priority":
+			inBand = cand.Candidate.Pool.Priority == top.Candidate.Pool.Priority &&
+				top.Score-cand.Score <= epsilon
+		default:
+			inBand = top.Score-cand.Score <= epsilon
+		}
+		if inBand {
 			bandLen++
 		} else {
 			break
@@ -309,24 +354,88 @@ func selectFromScored(scored []ScoredCandidate, epsilon float64, randIntN func(i
 		return 0
 	}
 	if bandLen == 2 {
-		return pickBetterPair(scored, 0, 1, randIntN)
+		return pickBetterPair(scored, 0, 1, algorithm, randIntN)
 	}
 
 	// Power-of-Two Choices (P2C) across near-tied band of size >= 3.
 	if randIntN == nil {
 		return 0
 	}
-	i := randIntN(bandLen)
-	j := randIntN(bandLen - 1)
-	if j >= i {
-		j++
-	}
-	return pickBetterPair(scored, i, j, randIntN)
+
+	// Use weighted P2C sampling when slice weights differ inside the band; fall back
+	// to uniform P2C when all weights in the band are equal.
+	i, j := chooseP2CPair(scored[:bandLen], randIntN)
+	return pickBetterPair(scored, i, j, algorithm, randIntN)
 }
 
-func pickBetterPair(scored []ScoredCandidate, i, j int, randIntN func(int) int) int {
+func chooseP2CPair(band []ScoredCandidate, randIntN func(int) int) (int, int) {
+	n := len(band)
+	firstW := effectiveSliceWeight(band[0].Candidate.Slice)
+	uniform := true
+	totalW := firstW
+	for idx := 1; idx < n; idx++ {
+		w := effectiveSliceWeight(band[idx].Candidate.Slice)
+		if w != firstW {
+			uniform = false
+		}
+		totalW += w
+	}
+	if uniform || totalW <= 0 {
+		i := randIntN(n)
+		j := randIntN(n - 1)
+		if j >= i {
+			j++
+		}
+		return i, j
+	}
+
+	pickWeighted := func(exclude int, sumW int) int {
+		r := randIntN(sumW)
+		acc := 0
+		for idx := 0; idx < n; idx++ {
+			if idx == exclude {
+				continue
+			}
+			acc += effectiveSliceWeight(band[idx].Candidate.Slice)
+			if r < acc {
+				return idx
+			}
+		}
+		for idx := n - 1; idx >= 0; idx-- {
+			if idx != exclude {
+				return idx
+			}
+		}
+		return 0
+	}
+
+	i := pickWeighted(-1, totalW)
+	remW := totalW - effectiveSliceWeight(band[i].Candidate.Slice)
+	j := pickWeighted(i, remW)
+	return i, j
+}
+
+func pickBetterPair(scored []ScoredCandidate, i, j int, algorithm string, randIntN func(int) int) int {
 	a := scored[i]
 	b := scored[j]
+
+	// 0. Preserve strict algorithm ordering invariant before queue/score tie-breaking.
+	switch algorithm {
+	case "lowest_cost_first":
+		if math.Abs(a.NormCostTier-b.NormCostTier) > costSpanEpsilon {
+			if a.NormCostTier < b.NormCostTier {
+				return i
+			}
+			return j
+		}
+	case "strict_priority":
+		if a.Candidate.Pool.Priority != b.Candidate.Pool.Priority {
+			if a.Candidate.Pool.Priority < b.Candidate.Pool.Priority {
+				return i
+			}
+			return j
+		}
+	}
 
 	// 1. Lower EffectiveQueue wins.
 	if a.EffectiveQueue != b.EffectiveQueue {
@@ -349,8 +458,22 @@ func pickBetterPair(scored []ScoredCandidate, i, j int, randIntN func(int) int) 
 		}
 		return j
 	}
-	// 4. Fair coin flip on exact tie.
-	if randIntN != nil && randIntN(2) == 1 {
+	// 4. Slice.Weight-biased tie-break (exact 50/50 coin flip when weights are equal).
+	wa := effectiveSliceWeight(a.Candidate.Slice)
+	wb := effectiveSliceWeight(b.Candidate.Slice)
+	if wa == wb {
+		if randIntN != nil && randIntN(2) == 1 {
+			return j
+		}
+		return i
+	}
+	if randIntN == nil {
+		if wb > wa {
+			return j
+		}
+		return i
+	}
+	if randIntN(wa+wb) >= wa {
 		return j
 	}
 	return i

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -29,11 +30,12 @@ type healthcheckData struct {
 
 func runHealthcheck(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	specs := map[string]flagSpec{
-		"url":     {kind: flagKindValue},
-		"timeout": {kind: flagKindValue},
-		"json":    {kind: flagKindBool},
-		"h":       {kind: flagKindBool},
-		"help":    {kind: flagKindBool},
+		"url":        {kind: flagKindValue},
+		"timeout":    {kind: flagKindValue},
+		"bearer-env": {kind: flagKindValue},
+		"json":       {kind: flagKindBool},
+		"h":          {kind: flagKindBool},
+		"help":       {kind: flagKindBool},
 	}
 
 	wantJSON := hasJSONFlag(args)
@@ -45,10 +47,12 @@ func runHealthcheck(ctx context.Context, args []string, stdout, stderr io.Writer
 	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var urlFlag string
+	var bearerEnvFlag string
 	var timeout time.Duration
 	var jsonOut bool
 
 	fs.StringVar(&urlFlag, "url", "", "health endpoint URL (default: http://127.0.0.1:9090/healthz)")
+	fs.StringVar(&bearerEnvFlag, "bearer-env", "", "optional environment variable name holding a Bearer token")
 	fs.DurationVar(&timeout, "timeout", defaultHealthcheckTimeout, "HTTP probe timeout")
 	fs.BoolVar(&jsonOut, "json", false, "emit machine-readable JSON envelope")
 
@@ -88,6 +92,7 @@ func runHealthcheck(ctx context.Context, args []string, stdout, stderr io.Writer
 	defer cancel()
 
 	tr := &http.Transport{
+		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout: timeout,
 		}).DialContext,
@@ -110,6 +115,11 @@ func runHealthcheck(ctx context.Context, args []string, stdout, stderr io.Writer
 		return emitCLIError("healthcheck", "", false, jsonOut, "HEALTHCHECK-REQ", reqErr.Error(), "Verify the target healthcheck URL", stdout, stderr)
 	}
 	req.Header.Set("User-Agent", "magic-box-mesh-healthcheck")
+	if envName := strings.TrimSpace(bearerEnvFlag); envName != "" {
+		if token := strings.TrimSpace(os.Getenv(envName)); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
 
 	start := time.Now()
 	resp, doErr := client.Do(req) //nolint:gosec // Healthcheck intentionally probes an operator-configured URL with redirects strictly disabled (TRAP-14).
@@ -166,11 +176,12 @@ func runHealthcheck(ctx context.Context, args []string, stdout, stderr io.Writer
 
 func printHealthcheckUsage(w io.Writer) {
 	_, _ = io.WriteString(w, `Usage:
-  magic-box-mesh healthcheck --url http://127.0.0.1:9090/healthz [--timeout 2s] [--json]
+  magic-box-mesh healthcheck --url http://127.0.0.1:9090/healthz [--timeout 2s] [--bearer-env ENV_VAR] [--json]
 
 Flags:
   --url <url>           HTTP/HTTPS liveness probe URL (default: http://127.0.0.1:9090/healthz)
   --timeout <duration>  Request timeout (default: 2s)
+  --bearer-env <name>   Optional environment variable holding Bearer token for Authorization header
   --json                Emit universal CLI JSON envelope to stdout
 `)
 }

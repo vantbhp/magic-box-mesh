@@ -110,7 +110,9 @@ type Scraper struct {
 	closed     bool
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
+	runCtx     context.Context
 	runCancel  context.CancelFunc
+	runSem     chan struct{}
 	wg         sync.WaitGroup
 	closeOnce  sync.Once
 }
@@ -155,7 +157,7 @@ func NewScraper(cfg planner.TelemetryConfig, pools []planner.PoolConfig, opts ..
 	staleAfter := time.Duration(staleMs) * time.Millisecond
 
 	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout:   scrapeTimeout,
 			KeepAlive: 30 * time.Second,
@@ -250,11 +252,17 @@ func (s *Scraper) Start(ctx context.Context) {
 	s.started = true
 
 	runCtx, cancel := context.WithCancel(ctx)
+	s.runCtx = runCtx
 	s.runCancel = cancel
 	sem := make(chan struct{}, s.concurrencyLimit)
-	targetCount := len(s.targets)
+	s.runSem = sem
+	s.mu.RLock()
+	targets := make([]*scrapeTarget, len(s.targets))
+	copy(targets, s.targets)
+	s.mu.RUnlock()
+	targetCount := len(targets)
 
-	for i, target := range s.targets {
+	for i, target := range targets {
 		s.wg.Add(1)
 		jitter := computeStartupJitter(i, targetCount, s.scrapeInterval)
 		go func(t *scrapeTarget, initialDelay time.Duration) {
@@ -263,6 +271,73 @@ func (s *Scraper) Start(ctx context.Context) {
 		}(target, jitter)
 	}
 	s.lifeMu.Unlock()
+}
+
+// SyncPools registers any newly added slices from a hot-reloaded config without
+// disturbing existing slices' in-flight counters or active scrape loops.
+func (s *Scraper) SyncPools(cfg planner.TelemetryConfig, pools []planner.PoolConfig) {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.closed {
+		return
+	}
+
+	s.mu.Lock()
+	existingTargets := make(map[string]bool, len(s.targets))
+	for _, t := range s.targets {
+		existingTargets[t.sliceID] = true
+	}
+
+	var newTargets []*scrapeTarget
+	for _, pool := range pools {
+		modelFilter := pool.UpstreamModelID
+		if modelFilter == "" {
+			modelFilter = pool.ModelID
+		}
+		for _, sl := range pool.Slices {
+			adapter := sl.TelemetryAdapter
+			if adapter == "" {
+				adapter = planner.AdapterPassiveOnly
+			}
+			if _, exists := s.slices[sl.SliceID]; !exists {
+				s.slices[sl.SliceID] = &sliceEntry{
+					adapter:         adapter,
+					snap:            newEmptySnapshot(sl.SliceID, pool.PoolID, adapter),
+					lastRollingRate: -1.0,
+				}
+			}
+			if adapter == planner.AdapterPassiveOnly || existingTargets[sl.SliceID] {
+				continue
+			}
+			existingTargets[sl.SliceID] = true
+			override := resolveMetricOverride(cfg.Adapters, sl.SliceID, pool.PoolID, adapter)
+			t := &scrapeTarget{
+				sliceID:     sl.SliceID,
+				poolID:      pool.PoolID,
+				adapter:     adapter,
+				metricsURL:  buildMetricsURL(sl.Endpoint, sl.MetricsPath),
+				apiKeyEnv:   sl.APIKeyEnv,
+				modelFilter: modelFilter,
+				override:    override,
+			}
+			s.targets = append(s.targets, t)
+			newTargets = append(newTargets, t)
+		}
+	}
+	sort.Slice(s.targets, func(i, j int) bool {
+		return s.targets[i].sliceID < s.targets[j].sliceID
+	})
+	s.mu.Unlock()
+
+	if s.enabled && s.started && s.runCtx != nil && s.runSem != nil {
+		for _, target := range newTargets {
+			s.wg.Add(1)
+			go func(t *scrapeTarget) {
+				defer s.wg.Done()
+				s.runTargetLoop(s.runCtx, t, 0, s.runSem)
+			}(target)
+		}
+	}
 }
 
 func (s *Scraper) runTargetLoop(
@@ -329,7 +404,11 @@ func (s *Scraper) ScrapeOnce(ctx context.Context) {
 	s.lifeMu.Unlock()
 	defer s.wg.Done()
 
-	if len(s.targets) == 0 {
+	s.mu.RLock()
+	targets := make([]*scrapeTarget, len(s.targets))
+	copy(targets, s.targets)
+	s.mu.RUnlock()
+	if len(targets) == 0 {
 		return
 	}
 
@@ -341,7 +420,7 @@ func (s *Scraper) ScrapeOnce(ctx context.Context) {
 
 	sem := make(chan struct{}, s.concurrencyLimit)
 	var localWG sync.WaitGroup
-	for _, target := range s.targets {
+	for _, target := range targets {
 		localWG.Add(1)
 		go func(t *scrapeTarget) {
 			defer localWG.Done()
@@ -510,6 +589,9 @@ func (s *Scraper) getOrCreateEntry(sliceID string) *sliceEntry {
 
 func (s *Scraper) isFreshEntry(entry *sliceEntry, now time.Time) bool {
 	if entry.adapter == planner.AdapterPassiveOnly {
+		return false
+	}
+	if !entry.snap.ScrapeOK {
 		return false
 	}
 	if entry.snap.ObservedAt.IsZero() {

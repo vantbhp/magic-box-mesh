@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Zero-K8s multi-stage static container image for magic-box-mesh.
 
-FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=v0.1.0-gate1
+ARG VERSION=v0.1.1-gate1
 ARG GIT_SHA=dev
 ARG BUILD_DATE=unknown
 
@@ -24,9 +24,9 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     -ldflags="-s -w -X github.com/vantbhp/magic-box-mesh/internal/version.Version=${VERSION} -X github.com/vantbhp/magic-box-mesh/internal/version.Commit=${GIT_SHA} -X github.com/vantbhp/magic-box-mesh/internal/version.BuildDate=${BUILD_DATE}" \
     -o /out/magic-box-mesh ./cmd/magic-box-mesh
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
-ARG VERSION=v0.1.0-gate1
+ARG VERSION=v0.1.1-gate1
 ARG GIT_SHA=dev
 
 LABEL org.opencontainers.image.title="magic-box-mesh" \

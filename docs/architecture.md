@@ -1,6 +1,6 @@
-# `magic-box-mesh` Architecture & Engineering Reference (`v0.1.0-gate1`)
+# `magic-box-mesh` Architecture & Engineering Reference (`v0.1.1-gate1`)
 
-This document specifies the internal package architecture, runtime state machines, mathematical routing invariants, streaming circuit-breaker semantics, surgical canary isolation controls, security boundaries, and the 15 locked P0/P1 engineering traps enforced by `vantbhp/magic-box-mesh` (`v0.1.0-gate1`, pure Go `CGO_ENABLED=0`).
+This document specifies the internal package architecture, runtime state machines, mathematical routing invariants, streaming circuit-breaker semantics, surgical canary isolation controls, security boundaries, and the 15 locked P0/P1 engineering traps enforced by `vantbhp/magic-box-mesh` (`v0.1.1-gate1`, pure Go `CGO_ENABLED=0`).
 
 ---
 
@@ -17,7 +17,7 @@ flowchart TD
     BRK["internal/breaker (Layer 1: Zombie TTFT/TBT FSM & Watchdog)"]
     CNY["internal/canary (Layer 1: Split/Shadow & Sticky Auto-Rollback)"]
     EMT["internal/emitter (Layer 1: Compose, SSH/systemd & Tailscale Emitter)"]
-    DOC["internal/doctor (Layer 1: Pre-Flight Security & Mock/Live Auditor)"]
+    DOC["internal/doctor (Layer 2: Pre-Flight Security, Prometheus Parse & Mock/Live Auditor)"]
     PLN["internal/planner (Layer 0: Schema, Hardware, Guards MESH-GUARD-01..10)"]
     VER["internal/version (Layer 0: ldflags Build Metadata)"]
     TST["internal/testutil (Layer 0: Loopback HTTP/SSE SimBackend)"]
@@ -49,13 +49,14 @@ flowchart TD
     EMT --> PLN
     EMT --> VER
     DOC --> PLN
+    DOC --> TEL
 ```
 
 ### Layer Boundary Invariants
 
 - **Layer 0 (`planner`, `version`, `testutil`):** Zero imports of other `internal/*` packages. `go.yaml.in/yaml/v3` (`v3.0.6`, 0 transitive dependencies) is the sole third-party module in `go.mod`.
-- **Layer 1 (`telemetry`, `breaker`, `canary`, `emitter`, `doctor`):** May import Layer 0 only — **zero horizontal imports** among Layer-1 packages. Cross-cutting runtime reactions (`telemetry -> breaker` feed, `breaker -> prefix invalidation`, `canary rollback -> prefix invalidation`) are wired exclusively via callback hooks (`WithOnSnapshot`, `SetOnTrip`, `SetOnRollback`) in Layer 2/3.
-- **Layer 2 (`router`):** Coordinates Layer 0 and Layer 1 (`telemetry`, `breaker`, `canary`, `planner`) behind two physically isolated `http.Handler` trees (`DataHandler()` and `AdminHandler()`).
+- **Layer 1 (`telemetry`, `breaker`, `canary`, `emitter`):** May import Layer 0 only — **zero horizontal imports** among Layer-1 packages. Cross-cutting runtime reactions (`telemetry -> breaker` feed, `breaker -> prefix invalidation`, `canary rollback -> prefix invalidation`) are wired exclusively via callback hooks (`WithOnSnapshot`, `SetOnTrip`, `SetOnRollback`) in Layer 2/3.
+- **Layer 2 (`router`, `doctor`):** Coordinates Layer 0 and Layer 1 (`telemetry`, `breaker`, `canary`, `planner`); `router` owns the physically isolated `DataHandler()` and `AdminHandler()` trees, and `doctor` runs pre-flight config guards and live Prometheus `/metrics` stream parsing via `telemetry.ParsePrometheusStream`. Neither imports the other.
 - **Layer 3 (`cmd/magic-box-mesh`, `tests/e2e`):** Composition roots only; all business logic remains testable in Layer 0–2 without process-global state.
 
 ---
@@ -66,8 +67,8 @@ flowchart TD
 
 | Plane | Default Listener | Exposed Routes | Security Posture |
 | :--- | :--- | :--- | :--- |
-| **Data Plane** | `network.listen_data_plane` (default `127.0.0.1:8080`, Tailnet `100.64.x.y:8080` in prod) | `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `GET /healthz`, `GET /readyz` | Returns HTTP `404` on `/metrics` and `/admin/*`; optional constant-time bearer auth via `data_plane_bearer_env`; `http.MaxBytesReader` body cap (`16 MiB` default) |
-| **Admin Plane** | `network.listen_admin` (default `127.0.0.1:9090`) | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /admin/v1/state`, `POST /admin/v1/drain`, `POST /admin/v1/breaker/{id}/{open,drain,reset}`, `POST /admin/v1/canary/{id}/{rollback,resume}` | Loopback-bound by default; every mutating `POST /admin/v1/*` route enforces constant-time SHA-256 + `crypto/subtle` auth via `admin_api_key_env` (or `admin_bearer_env`) |
+| **Data Plane** | `network.listen_data_plane` (default `127.0.0.1:8080`, Tailnet `100.64.x.y:8080` in prod) | `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /healthz`, `GET /readyz` | Returns HTTP `404` on `/metrics` and `/admin/*`; optional constant-time auth via `data_plane_bearer_env` (`Authorization: Bearer` + Anthropic `x-api-key` on `/v1/messages*`); `http.MaxBytesReader` body cap (`16 MiB` default) + body read deadline |
+| **Admin Plane** | `network.listen_admin` (default `127.0.0.1:9090`) | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /admin/v1/state`, `POST /admin/v1/drain`, `POST /admin/v1/reload`, `POST /admin/v1/breaker/{id}/{open,drain,reset}`, `POST /admin/v1/canary/{id}/{rollback,resume}` | Loopback-bound by default; `/metrics`, `/admin/v1/state`, and all mutating `POST /admin/v1/*` routes enforce constant-time SHA-256 + `crypto/subtle` auth via `admin_api_key_env` (or `admin_bearer_env`), failing closed if non-loopback without auth |
 
 Every data-plane response emits non-sensitive routing observability headers: `X-MagicBox-Mesh-State`, `X-MagicBox-Node`, `X-MagicBox-Pool`, `X-MagicBox-Slice`, `X-MagicBox-Vendor`, and `X-MagicBox-Canary-Role` (`baseline` | `canary` | `none`).
 

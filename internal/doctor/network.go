@@ -28,6 +28,7 @@ type localNetworkSnapshot struct {
 type probeResult struct {
 	StatusCode      int
 	BodyBytes       int
+	Body            []byte
 	BodyExceeded    bool
 	RedirectBlocked bool
 	Location        string
@@ -417,6 +418,7 @@ func newSafeProbeClient(opts Options) (*http.Client, func()) {
 		KeepAlive: 15 * time.Second,
 	}
 	tr := &http.Transport{
+		Proxy:                 nil,
 		DialContext:           dialer.DialContext,
 		MaxIdleConns:          16,
 		MaxIdleConnsPerHost:   4,
@@ -519,5 +521,6 @@ func probeEndpoint(ctx context.Context, client *http.Client, targetURL, bearerTo
 	return probeResult{
 		StatusCode: resp.StatusCode,
 		BodyBytes:  len(body),
+		Body:       body,
 	}
 }

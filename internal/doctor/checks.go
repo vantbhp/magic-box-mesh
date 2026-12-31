@@ -3,6 +3,7 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/vantbhp/magic-box-mesh/internal/planner"
+	"github.com/vantbhp/magic-box-mesh/internal/telemetry"
 )
 
 var (
@@ -36,6 +38,7 @@ var (
 
 type orderedSlice struct {
 	PoolID string
+	Pool   planner.PoolConfig
 	Slice  planner.SliceConfig
 }
 
@@ -132,7 +135,7 @@ func sortedSlices(cfg *planner.MeshConfig) []orderedSlice {
 	out := make([]orderedSlice, 0, countSlices(cfg))
 	for _, p := range cfg.Pools {
 		for _, sl := range p.Slices {
-			out = append(out, orderedSlice{PoolID: p.PoolID, Slice: sl})
+			out = append(out, orderedSlice{PoolID: p.PoolID, Pool: p, Slice: sl})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -601,7 +604,31 @@ func check07UpstreamMetrics(
 				entry.Slice.SliceID, maxScrapeBytes,
 			))
 		case res.StatusCode >= 200 && res.StatusCode <= 299:
-			scrapeable++
+			modelFilter := entry.Pool.UpstreamModelID
+			if modelFilter == "" {
+				modelFilter = entry.Pool.ModelID
+			}
+			override := resolveDoctorMetricOverride(cfg.Telemetry.Adapters, entry.Slice.SliceID, entry.PoolID, entry.Slice.TelemetryAdapter)
+			snap, parseErr := telemetry.ParsePrometheusStream(
+				bytes.NewReader(res.Body),
+				entry.Slice.TelemetryAdapter,
+				modelFilter,
+				override,
+				maxScrapeBytes,
+			)
+			if parseErr != nil {
+				scrapeFailures = append(scrapeFailures, fmt.Sprintf(
+					"%s: failed to parse Prometheus /metrics (%s): %v",
+					entry.Slice.SliceID, entry.Slice.TelemetryAdapter, parseErr,
+				))
+			} else if snap.MatchedSeries == 0 {
+				scrapeFailures = append(scrapeFailures, fmt.Sprintf(
+					"%s: /metrics returned HTTP %d but matched 0 required %s queue/KV series (verify --enable-metrics and --served-model-name)",
+					entry.Slice.SliceID, res.StatusCode, entry.Slice.TelemetryAdapter,
+				))
+			} else {
+				scrapeable++
+			}
 		default:
 			scrapeFailures = append(scrapeFailures, fmt.Sprintf(
 				"%s: unexpected HTTP %d on %s",
@@ -646,10 +673,39 @@ func check07UpstreamMetrics(
 
 	check.Status = StatusPass
 	check.Detail = fmt.Sprintf(
-		"all %d/%d upstream Prometheus /metrics endpoints are scrapeable with zero redirects",
+		"all %d/%d upstream Prometheus /metrics endpoints are scrapeable with matched queue/KV series and zero redirects",
 		scrapeable, attempted,
 	)
 	return check
+}
+
+func resolveDoctorMetricOverride(
+	adapters map[string]planner.GenericMetricOverride,
+	sliceID, poolID string,
+	adapter planner.TelemetryAdapter,
+) *planner.GenericMetricOverride {
+	if len(adapters) == 0 {
+		return nil
+	}
+	if ov, ok := adapters[sliceID]; ok {
+		cp := ov
+		return &cp
+	}
+	if ov, ok := adapters[poolID]; ok {
+		cp := ov
+		return &cp
+	}
+	if ov, ok := adapters[string(adapter)]; ok {
+		cp := ov
+		return &cp
+	}
+	if adapter == planner.AdapterGeneric {
+		if ov, ok := adapters["generic"]; ok {
+			cp := ov
+			return &cp
+		}
+	}
+	return nil
 }
 
 func check08CanaryPatchReadiness(cfg *planner.MeshConfig, mockProfile MockProfile) DoctorCheck {

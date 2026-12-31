@@ -66,6 +66,7 @@ type SliceBreakerStatus struct {
 	WindowZombies      int       `json:"window_zombies"`
 	WindowOutcomes     int       `json:"window_outcomes"`
 	TripCount          int       `json:"trip_count"`
+	ConsecutiveTrips   int       `json:"consecutive_trips"`
 	HalfOpenInFlight   int       `json:"half_open_in_flight"`
 	HalfOpenSuccesses  int       `json:"half_open_successes"`
 	LastTripReason     string    `json:"last_trip_reason,omitempty"`
@@ -80,6 +81,15 @@ type ProbeTarget struct {
 	Endpoint        string
 	UpstreamModelID string
 	APIKeyEnv       string
+	APIProtocols    []string
+}
+
+// SliceTopology associates a slice with its physical host node and GPU indices for
+// eject_scope ("slice", "gpu", "node") isolation cascades.
+type SliceTopology struct {
+	SliceID    string
+	NodeID     string
+	GPUIndices []int
 }
 
 // BreakerController enforces per-slice Zombie-GPU TTFT/TBT circuit breaking with
@@ -161,6 +171,34 @@ func WithProbeLeaseTTL(d time.Duration) Option {
 	return func(m *FSMManager) {
 		if d > 0 {
 			m.probeLeaseTTL = d
+		}
+	}
+}
+
+// WithSliceTopology registers node/GPU membership metadata for eject_scope ("gpu", "node") cascades.
+func WithSliceTopology(topo map[string]SliceTopology) Option {
+	return func(m *FSMManager) {
+		if len(topo) == 0 {
+			return
+		}
+		if m.topology == nil {
+			m.topology = make(map[string]SliceTopology, len(topo))
+		}
+		for id, entry := range topo {
+			key := id
+			if key == "" {
+				key = entry.SliceID
+			}
+			if key == "" {
+				continue
+			}
+			entry.SliceID = key
+			if len(entry.GPUIndices) > 0 {
+				cp := make([]int, len(entry.GPUIndices))
+				copy(cp, entry.GPUIndices)
+				entry.GPUIndices = cp
+			}
+			m.topology[key] = entry
 		}
 	}
 }

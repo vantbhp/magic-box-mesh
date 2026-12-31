@@ -10,7 +10,7 @@ metadata:
   environment: production
   preset: brev_b300_h100nvl_tiered
   owner: flamo-infra
-  revision: v0.1.0-gate1
+  revision: v0.1.1-gate1
   labels:
     provider: nvidia-brev
     routing_demo: composite-cost-cache-queue
@@ -227,7 +227,7 @@ pools:
         hbm_budget_gib: 1074.36
         max_context_tokens: 131072
         use_patch: true
-        parallelism: { tp: 4, pp: 1, ep: 4, dp: 1 }
+        parallelism: { tp: 4, pp: 1, ep: 4, dp: 4 }
         hardware_slice:
           kind: nvidia_exclusive
           gpu_indices: [0, 1, 2, 3]

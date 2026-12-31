@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/textproto"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,8 +78,14 @@ var terminalStreamAbortEvent = []byte(
 )
 
 type inferenceMeta struct {
-	Model  string `json:"model"`
-	Stream bool   `json:"stream"`
+	Model               string          `json:"model"`
+	Stream              bool            `json:"stream"`
+	MaxTokens           int             `json:"max_tokens"`
+	MaxCompletionTokens int             `json:"max_completion_tokens"`
+	Messages            json.RawMessage `json:"messages"`
+	System              json.RawMessage `json:"system"`
+	Prompt              json.RawMessage `json:"prompt"`
+	Input               json.RawMessage `json:"input"`
 }
 
 type preCommitResult struct {
@@ -106,14 +115,16 @@ type preCommitError struct {
 func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rt.stats.totalRequests.Add(1)
+		// Capture immutable routing snapshot once for the entire request / SSE stream lifecycle.
+		snap := rt.snap.Load()
 
-		// FOUNDER LOCK #2a: Enforce optional constant-time data-plane bearer auth.
-		if !rt.authorizeDataPlane(w, r) {
+		// FOUNDER LOCK #2a: Enforce optional constant-time data-plane auth (Bearer + Anthropic x-api-key).
+		if !rt.authorizeDataPlaneWithSnap(w, r, snap) {
 			return
 		}
 
 		// Enforce 4-state operational readiness gate (LOADING / DRAINING / EMPTY -> 503).
-		opState := rt.OperationalState()
+		opState := rt.operationalStateWithSnap(snap)
 		if opState == OpStateLoading || opState == OpStateDraining || opState == OpStateEmpty {
 			rt.stats.rejected503.Add(1)
 			w.Header().Set("Retry-After", "2")
@@ -123,16 +134,28 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 			return
 		}
 
-		// FOUNDER LOCK #2a: Bound request body with http.MaxBytesReader before touching upstream.
-		maxBody := rt.maxBodyBytes()
+		// FOUNDER LOCK #2a: Bound request body with http.MaxBytesReader and read deadline against slow-body DoS.
+		maxBody := snap.maxBodyBytes()
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		bodyRC := http.NewResponseController(w)
+		if readBudget := rt.bodyReadTimeout(); readBudget > 0 {
+			_ = bodyRC.SetReadDeadline(time.Now().Add(readBudget))
+		}
 		reqBody, err := io.ReadAll(r.Body)
+		// Always clear read deadline immediately after body read before upstream I/O or SSE streaming.
+		_ = bodyRC.SetReadDeadline(time.Time{})
 		if err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				rt.stats.rejected413.Add(1)
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error",
 					"request_body_too_large", "request body exceeds maximum allowed size")
+				return
+			}
+			var netErr net.Error
+			if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+				writeJSONError(w, http.StatusRequestTimeout, "invalid_request_error",
+					"request_body_timeout", "timed out reading request body")
 				return
 			}
 			writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
@@ -153,16 +176,28 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 			return
 		}
 
-		logicalModelID, allCands, ok := rt.resolveModelCandidates(reqModel)
+		logicalModelID, allCands, ok := snap.resolveModelCandidates(reqModel)
 		if !ok || len(allCands) == 0 {
 			writeJSONError(w, http.StatusNotFound, "invalid_request_error",
 				"model_not_found", fmt.Sprintf("model %q is not configured in this mesh", reqModel))
 			return
 		}
 
+		// Enforce ModelConfig.APIProtocols when explicitly configured.
+		if reqProto := endpointKindToProtocol(endpointKind); reqProto != "" {
+			if modCfg, hasModel := snap.modelsByID[logicalModelID]; hasModel && len(modCfg.APIProtocols) > 0 {
+				if !slices.Contains(modCfg.APIProtocols, reqProto) {
+					writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+						"unsupported_api_protocol",
+						fmt.Sprintf("model %q does not support protocol %q (supported: %v)", logicalModelID, reqProto, modCfg.APIProtocols))
+					return
+				}
+			}
+		}
+
 		// Enforce optional fail-closed vendor pinning header (X-MagicBox-Vendor / X-MBM-Vendor).
 		candidates := allCands
-		if pinnedVendor, pinned := rt.requestedVendorPin(r); pinned {
+		if pinnedVendor, pinned := snap.requestedVendorPin(r); pinned {
 			filtered := make([]Candidate, 0, len(allCands))
 			for _, c := range allCands {
 				if c.Pool.Vendor == pinnedVendor {
@@ -181,9 +216,13 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 			candidates = filtered
 		}
 
+		// Apply ServingRole and MaxContextTokens candidate preference filters cleanly.
+		candidates = filterCandidatesByServingRole(candidates, endpointKind, r.Header.Get(HeaderServingRole))
+		candidates = filterCandidatesByMaxContext(candidates, estimateRequestTokens(meta))
+
 		// Evaluate canary routing and asynchronous shadow mirroring decision.
-		sessionKey := strings.TrimSpace(r.Header.Get(rt.stickySessionHeader()))
-		canaryOverride := strings.TrimSpace(r.Header.Get(rt.canaryOverrideHeader()))
+		sessionKey := strings.TrimSpace(r.Header.Get(snap.stickySessionHeader()))
+		canaryOverride := strings.TrimSpace(r.Header.Get(snap.canaryOverrideHeader()))
 		var canaryDec canary.Decision
 		if rt.canaries != nil {
 			canaryDec = rt.canaries.Decide(logicalModelID, sessionKey, canaryOverride)
@@ -202,6 +241,13 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 				writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
 					"no_healthy_backends", "no baseline slices match routing constraints")
 				return
+			} else {
+				// Client pinned vendor outside canaryDec.TargetPoolID: clear canary attribution
+				// so unrelated vendor outcomes never pollute canary rollback statistics.
+				canaryDec.Role = canary.RoleNone
+				canaryDec.ExperimentID = ""
+				canaryDec.ShouldShadow = false
+				canaryDec.ShadowPoolID = ""
 			}
 
 			// Allow baseline fallback when canary pool has zero healthy slices, unless explicitly forced.
@@ -217,11 +263,11 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 		// TRAP-06: Skip shadow dispatch whenever incoming request already carries X-MagicBox-Shadow.
 		if canaryDec.ShouldShadow && canaryDec.ShadowPoolID != "" && rt.canaries != nil &&
 			strings.TrimSpace(r.Header.Get(HeaderShadow)) == "" {
-			rt.maybeDispatchShadow(r, reqBody, canaryDec)
+			rt.maybeDispatchShadow(snap, r, reqBody, canaryDec)
 		}
 
 		// Extract prefix keys and look up warm affinity ONCE outside the admission lock.
-		weights := rt.resolveWeights(logicalModelID, r.Header.Get(HeaderSLATier))
+		weights := snap.resolveWeights(logicalModelID, r.Header.Get(HeaderSLATier))
 		var prefixKeys []BlockHash
 		var prefixScores map[string]float64
 		if rt.prefix != nil {
@@ -234,11 +280,13 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 		}
 
 		// Phase 1: Pre-Commit loop (STRUCTURAL BARRIER: w is NEVER passed to attemptPreCommit).
-		maxAttempts := 1 + rt.maxPreFirstByteRetries()
+		maxAttempts := 1 + snap.maxPreFirstByteRetries()
 		tried := make(map[string]bool, maxAttempts)
 		activePool := primaryCandidates
 		activeCanaryRole := canaryDec.Role
 		switchedToBaseline := false
+		allowCrossVendor := snap.allowCrossVendorL7Fallback()
+		var lockedPrimaryVendor planner.Vendor
 
 		var lastErr *preCommitError
 
@@ -248,39 +296,55 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 				return
 			}
 
+			poolForAttempt := activePool
+			if !allowCrossVendor && lockedPrimaryVendor != "" {
+				poolForAttempt = filterCandidatesByVendor(poolForAttempt, lockedPrimaryVendor)
+			}
+
 			chosen, releaseAttempt, acquired := rt.selectAndAcquire(
+				snap,
 				logicalModelID,
-				activePool,
+				poolForAttempt,
 				prefixScores,
 				weights,
 				tried,
 			)
 			if !acquired && !switchedToBaseline && len(baselineFallback) > 0 {
-				switchedToBaseline = true
-				activePool = baselineFallback
-				activeCanaryRole = canary.RoleBaseline
-				chosen, releaseAttempt, acquired = rt.selectAndAcquire(
-					logicalModelID,
-					activePool,
-					prefixScores,
-					weights,
-					tried,
-				)
+				fbPool := baselineFallback
+				if !allowCrossVendor && lockedPrimaryVendor != "" {
+					fbPool = filterCandidatesByVendor(fbPool, lockedPrimaryVendor)
+				}
+				if len(fbPool) > 0 {
+					switchedToBaseline = true
+					activePool = fbPool
+					activeCanaryRole = canary.RoleBaseline
+					chosen, releaseAttempt, acquired = rt.selectAndAcquire(
+						snap,
+						logicalModelID,
+						activePool,
+						prefixScores,
+						weights,
+						tried,
+					)
+				}
 			}
 			if !acquired {
 				break
+			}
+			if lockedPrimaryVendor == "" {
+				lockedPrimaryVendor = chosen.Candidate.Pool.Vendor
 			}
 
 			if attempt > 0 {
 				rt.stats.preFirstByteRetries.Add(1)
 			}
 
-			res, attemptErr := rt.attemptPreCommit(r, chosen.Candidate, reqBody, reqModel, meta.Stream)
+			res, attemptErr := rt.attemptPreCommit(snap, r, chosen.Candidate, reqBody, reqModel, meta.Stream)
 			if attemptErr == nil {
 				// Phase 2: Commit Barrier — hand off to commitAndStream with NO retry loop or candidates.
 				effectiveDec := canaryDec
 				effectiveDec.Role = activeCanaryRole
-				rt.commitAndStream(w, r, res, chosen.Candidate, effectiveDec, prefixKeys, releaseAttempt)
+				rt.commitAndStream(snap, w, r, res, chosen.Candidate, effectiveDec, prefixKeys, releaseAttempt)
 				return
 			}
 
@@ -315,7 +379,7 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 		// All pre-commit attempts exhausted without writing a single byte to w.
 		rt.stats.rejected503.Add(1)
 		w.Header().Set("Retry-After", "2")
-		w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.OperationalState())))
+		w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
 		errMsg := "no healthy upstream slices available to serve request"
 		if lastErr != nil && lastErr.err != nil {
 			errMsg = fmt.Sprintf("upstream unavailable after pre-commit attempts: %v", lastErr.err)
@@ -327,6 +391,7 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 // selectAndAcquire atomically runs ScoreCandidates -> epsilon-tie P2C -> breaker.Allow -> IncInFlight
 // inside a sub-microsecond per-model mutex that is NEVER held across network I/O (TRAP-04).
 func (rt *meshRouter) selectAndAcquire(
+	snap *routingSnapshot,
 	logicalModelID string,
 	pool []Candidate,
 	prefixScores map[string]float64,
@@ -348,15 +413,16 @@ func (rt *meshRouter) selectAndAcquire(
 	}
 
 	now := rt.clock()
-	scored := ScoreCandidates(remaining, prefixScores, rt.metrics, weights, rt.cfg.Routing.Normalization, now)
+	scored := ScoreCandidates(remaining, prefixScores, rt.metrics, weights, snap.cfg.Routing.Normalization, now)
 	if len(scored) == 0 {
 		return ScoredCandidate{}, nil, false
 	}
-	sortByAlgorithm(scored, rt.cfg.Routing.Algorithm)
+	algorithm := snap.cfg.Routing.Algorithm
+	sortByAlgorithm(scored, algorithm)
 
-	eps := rt.cfg.Routing.Normalization.EpsilonTieBand
+	eps := snap.epsilonTieBand()
 	for len(scored) > 0 {
-		idx := selectFromScored(scored, eps, rt.randIntN)
+		idx := selectFromScored(scored, algorithm, eps, rt.randIntN)
 		chosen := scored[idx]
 		sliceID := chosen.Candidate.Slice.SliceID
 
@@ -395,6 +461,7 @@ func (rt *meshRouter) selectAndAcquire(
 // By design it does NOT accept http.ResponseWriter, making pre-commit response writes
 // or comment leakage structurally impossible (TRAP-01).
 func (rt *meshRouter) attemptPreCommit(
+	snap *routingSnapshot,
 	r *http.Request,
 	cand Candidate,
 	reqBody []byte,
@@ -428,7 +495,7 @@ func (rt *meshRouter) attemptPreCommit(
 		}
 	}
 	upReq.ContentLength = int64(len(attemptBody))
-	rt.populateUpstreamHeaders(upReq.Header, r.Header, cand.Slice.APIKeyEnv)
+	rt.populateUpstreamHeaders(upReq.Header, r.Header, r.URL.Path, cand.Slice.APIKeyEnv)
 
 	startTime := rt.clock()
 	// #nosec G704 -- upstream slice endpoints are validated by planner.Validate and redirects are disabled
@@ -468,7 +535,7 @@ func (rt *meshRouter) attemptPreCommit(
 		}
 	}
 
-	// Pre-commit retryable upstream status codes: 429 / 502 / 503 / 504.
+	// Pre-commit retryable upstream status codes: 429 / 500 / 502 / 503 / 504.
 	if isRetryableStatus(resp.StatusCode) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, int64(maxErrorDrainBytes)))
 		var kind breaker.OutcomeKind
@@ -483,8 +550,8 @@ func (rt *meshRouter) attemptPreCommit(
 		}
 	}
 
-	ttftTimeout := rt.ttftTimeout()
-	tbtTimeout := rt.tbtTimeout()
+	ttftTimeout := snap.ttftTimeout()
+	tbtTimeout := snap.tbtTimeout()
 
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	isSSE := strings.Contains(contentType, "text/event-stream")
@@ -757,6 +824,7 @@ func (rt *meshRouter) attemptPreCommit(
 // commitAndStream executes Phase 2 after commit. It receives NO candidate list and NO
 // retry loop, making post-commit retry structurally impossible (TRAP-01).
 func (rt *meshRouter) commitAndStream(
+	snap *routingSnapshot,
 	w http.ResponseWriter,
 	r *http.Request,
 	res *preCommitResult,
@@ -786,13 +854,13 @@ func (rt *meshRouter) commitAndStream(
 	w.Header().Set(HeaderSelectedPool, cand.Pool.PoolID)
 	w.Header().Set(HeaderSelectedSlice, sliceID)
 	w.Header().Set(HeaderSelectedVendor, string(cand.Pool.Vendor))
-	w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.OperationalState())))
+	w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
 	if canaryDec.Role != "" && canaryDec.Role != canary.RoleNone {
 		w.Header().Set(HeaderCanaryRole, string(canaryDec.Role))
 	}
 
 	rc := http.NewResponseController(w)
-	downstreamTimeout := rt.downstreamWriteTimeout()
+	downstreamTimeout := snap.downstreamWriteTimeout()
 
 	// COMMIT BARRIER: write HTTP status header and initial buffered chunk.
 	setDownstreamDeadline(rc, downstreamTimeout)
@@ -821,7 +889,7 @@ func (rt *meshRouter) commitAndStream(
 	buf := *bufPtr
 
 	if !res.isSSE {
-		rt.streamNonSSEBody(w, r, rc, res, cand, canaryDec, prefixKeys, buf, downstreamTimeout)
+		rt.streamNonSSEBody(snap, w, r, rc, res, cand, canaryDec, prefixKeys, buf, downstreamTimeout)
 		return
 	}
 
@@ -967,6 +1035,7 @@ func (rt *meshRouter) commitAndStream(
 }
 
 func (rt *meshRouter) streamNonSSEBody(
+	snap *routingSnapshot,
 	w http.ResponseWriter,
 	r *http.Request,
 	rc *http.ResponseController,
@@ -978,7 +1047,7 @@ func (rt *meshRouter) streamNonSSEBody(
 	downstreamTimeout time.Duration,
 ) {
 	sliceID := cand.Slice.SliceID
-	readTimeout := rt.ttftTimeout()
+	readTimeout := snap.ttftTimeout()
 
 	for {
 		if r.Context().Err() != nil {
@@ -1103,21 +1172,24 @@ func (rt *meshRouter) recordOutcome(
 	}
 }
 
-func (rt *meshRouter) maybeDispatchShadow(r *http.Request, reqBody []byte, dec canary.Decision) {
-	shadowCands := rt.poolCandidates[dec.ShadowPoolID]
+func (rt *meshRouter) maybeDispatchShadow(snap *routingSnapshot, r *http.Request, reqBody []byte, dec canary.Decision) {
+	shadowCands := snap.poolCandidates[dec.ShadowPoolID]
 	if len(shadowCands) == 0 {
 		return
 	}
 
+	// Rotate across shadow pool slices via round-robin instead of always pinning index 0.
+	startIdx := int((rt.shadowRR.Add(1)-1)&0x7fffffff) % len(shadowCands)
 	var chosen *Candidate
-	for i := range shadowCands {
-		sid := shadowCands[i].Slice.SliceID
+	for offset := 0; offset < len(shadowCands); offset++ {
+		idx := (startIdx + offset) % len(shadowCands)
+		sid := shadowCands[idx].Slice.SliceID
 		if rt.breakers != nil {
 			if st, ok := rt.breakers.Status(sid); ok && st.State != breaker.StateClosed {
 				continue
 			}
 		}
-		chosen = &shadowCands[i]
+		chosen = &shadowCands[idx]
 		break
 	}
 	if chosen == nil {
@@ -1143,7 +1215,7 @@ func (rt *meshRouter) maybeDispatchShadow(r *http.Request, reqBody []byte, dec c
 	})
 }
 
-func (rt *meshRouter) populateUpstreamHeaders(dst, src http.Header, apiKeyEnv string) {
+func (rt *meshRouter) populateUpstreamHeaders(dst, src http.Header, reqPath, apiKeyEnv string) {
 	connTokens := collectConnectionTokens(src)
 
 	for rawKey, vals := range src {
@@ -1160,9 +1232,19 @@ func (rt *meshRouter) populateUpstreamHeaders(dst, src http.Header, apiKeyEnv st
 		dst.Set("Content-Type", "application/json")
 	}
 
+	isAnthropic := strings.HasPrefix(strings.TrimSpace(reqPath), "/v1/messages") ||
+		strings.TrimSpace(src.Get("Anthropic-Version")) != ""
+	if isAnthropic && dst.Get("Anthropic-Version") == "" {
+		dst.Set("Anthropic-Version", "2023-06-01")
+	}
+
 	if apiKeyEnv != "" {
 		if token, ok := rt.envLookup(apiKeyEnv); ok && token != "" {
-			dst.Set("Authorization", "Bearer "+token)
+			if isAnthropic {
+				dst.Set("x-api-key", token)
+			} else {
+				dst.Set("Authorization", "Bearer "+token)
+			}
 		}
 	}
 }
@@ -1226,6 +1308,7 @@ func buildUpstreamURL(endpoint, path, rawQuery string) string {
 func isRetryableStatus(code int) bool {
 	switch code {
 	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
 		http.StatusGatewayTimeout:
@@ -1233,6 +1316,130 @@ func isRetryableStatus(code int) bool {
 	default:
 		return false
 	}
+}
+
+func endpointKindToProtocol(endpointKind string) string {
+	switch endpointKind {
+	case "chat":
+		return "openai_chat"
+	case "comp":
+		return "openai_completions"
+	case "embed":
+		return "openai_embeddings"
+	case "messages", "messages_count_tokens":
+		return "anthropic_messages"
+	default:
+		return ""
+	}
+}
+
+func estimateRequestTokens(meta inferenceMeta) int {
+	rawBytes := len(meta.Messages) + len(meta.System) + len(meta.Prompt) + len(meta.Input)
+	estPrompt := rawBytes / 4
+	if rawBytes > 0 && estPrompt < 1 {
+		estPrompt = 1
+	}
+	gen := meta.MaxTokens
+	if meta.MaxCompletionTokens > gen {
+		gen = meta.MaxCompletionTokens
+	}
+	if gen < 0 {
+		gen = 0
+	}
+	return estPrompt + gen
+}
+
+func filterCandidatesByMaxContext(cands []Candidate, estTokens int) []Candidate {
+	if len(cands) <= 1 || estTokens <= 0 {
+		return cands
+	}
+	fitting := make([]Candidate, 0, len(cands))
+	for _, c := range cands {
+		if c.Slice.MaxContextTokens <= 0 || c.Slice.MaxContextTokens >= estTokens {
+			fitting = append(fitting, c)
+		}
+	}
+	if len(fitting) == 0 {
+		// All slices are smaller than estTokens: retain all candidates so upstream returns authoritative error.
+		return cands
+	}
+	return fitting
+}
+
+func filterCandidatesByServingRole(cands []Candidate, endpointKind, requestedRoleHeader string) []Candidate {
+	if len(cands) <= 1 {
+		return cands
+	}
+	reqRole := strings.ToLower(strings.TrimSpace(requestedRoleHeader))
+	if reqRole == "prefill" || reqRole == "decode" || reqRole == "unified" {
+		matched := make([]Candidate, 0, len(cands))
+		for _, c := range cands {
+			role := normalizeServingRole(c.Slice.ServingRole)
+			if role == reqRole || role == "unified" {
+				matched = append(matched, c)
+			}
+		}
+		if len(matched) > 0 {
+			return matched
+		}
+		return cands
+	}
+
+	if endpointKind == "embed" {
+		// Embeddings prefer unified or prefill slices over decode-only slices.
+		matched := make([]Candidate, 0, len(cands))
+		for _, c := range cands {
+			role := normalizeServingRole(c.Slice.ServingRole)
+			if role == "unified" || role == "prefill" {
+				matched = append(matched, c)
+			}
+		}
+		if len(matched) > 0 {
+			return matched
+		}
+		return cands
+	}
+
+	// Generative endpoints prefer unified slices; if a disaggregated pool has only
+	// prefill/decode slices, fall back cleanly to decode (or all candidates).
+	unified := make([]Candidate, 0, len(cands))
+	decode := make([]Candidate, 0, len(cands))
+	for _, c := range cands {
+		switch normalizeServingRole(c.Slice.ServingRole) {
+		case "unified":
+			unified = append(unified, c)
+		case "decode":
+			decode = append(decode, c)
+		}
+	}
+	if len(unified) > 0 {
+		return unified
+	}
+	if len(decode) > 0 {
+		return decode
+	}
+	return cands
+}
+
+func normalizeServingRole(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "prefill":
+		return "prefill"
+	case "decode":
+		return "decode"
+	default:
+		return "unified"
+	}
+}
+
+func filterCandidatesByVendor(cands []Candidate, vendor planner.Vendor) []Candidate {
+	out := make([]Candidate, 0, len(cands))
+	for _, c := range cands {
+		if c.Pool.Vendor == vendor {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func isJSONSSELine(line []byte) bool {

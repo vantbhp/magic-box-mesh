@@ -1,0 +1,348 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/vantbhp/magic-box-mesh/contracts/magic-box-node.v1.schema.json",
+  "title": "Magic Box Node & Mesh Wire Contract (magic-box-node/v1 & magic-box-mesh/v1)",
+  "description": "Canonical cross-hypervisor wire schema uniting cuda-magic-box, rocm-magic-box, nki-magic-box, and magic-box-mesh. Defines both the standalone magic-box-mesh/v1 MeshConfig emitted by `<vendor>-box export-mesh` and the reusable magic-box-node/v1 fragment (`--fragment`) plus Prometheus telemetry & quantization physics invariants.",
+  "type": "object",
+  "x-magic-box-invariants": {
+    "awq_int4_bytes_per_param": 0.5625,
+    "prometheus_adapters": {
+      "sglang_prometheus": {
+        "required_cli_flags": ["--enable-metrics", "--served-model-name"],
+        "health_path": "/health",
+        "metrics_path": "/metrics"
+      },
+      "nki_gateway_prometheus": {
+        "required_metrics": [
+          "nki_box_inflight_requests",
+          "nki_box_queue_depth",
+          "nki_box_kv_cache_utilization",
+          "nki_box_prefix_cache_hit_rate"
+        ],
+        "health_path": "/readyz",
+        "metrics_path": "/metrics"
+      }
+    },
+    "patch_kill_switch_env_by_hypervisor": {
+      "cuda-magic-box": "CUDA_BOX_USE_PATCH",
+      "rocm-magic-box": "ROCM_BOX_USE_PATCH",
+      "nki-magic-box": "NKI_KERNEL_POLICY",
+      "tpu-magic-box": "TPU_BOX_USE_PATCH"
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/StandaloneMeshConfig" },
+    { "$ref": "#/$defs/NodeFragment" }
+  ],
+  "$defs": {
+    "Vendor": {
+      "type": "string",
+      "enum": ["nvidia", "amd", "aws_neuron", "google_tpu"]
+    },
+    "HypervisorKind": {
+      "type": "string",
+      "enum": ["cuda-magic-box", "rocm-magic-box", "nki-magic-box", "tpu-magic-box"]
+    },
+    "QuantFormat": {
+      "type": "string",
+      "enum": ["nvfp4", "mxfp4", "mxfp8", "fp8_e4m3", "fp8_fnuz", "fp8_ocp", "awq_int4", "bf16"]
+    },
+    "SLATier": {
+      "type": "string",
+      "enum": ["realtime", "standard", "batch"]
+    },
+    "CostTier": {
+      "type": "string",
+      "enum": ["spot_burst", "economy", "workhorse", "flagship"]
+    },
+    "PatchMode": {
+      "type": "string",
+      "enum": ["vanilla", "surgical"]
+    },
+    "TelemetryAdapter": {
+      "type": "string",
+      "enum": [
+        "sglang_prometheus",
+        "vllm_prometheus",
+        "vllm_neuron_prometheus",
+        "nki_gateway_prometheus",
+        "generic_prometheus",
+        "passive_only"
+      ]
+    },
+    "APIProtocol": {
+      "type": "string",
+      "enum": ["openai_chat", "openai_completions", "openai_embeddings", "anthropic_messages"]
+    },
+    "FabricDomainConfig": {
+      "type": "object",
+      "required": ["domain_id", "vendor", "interconnect_kind", "collective_stack", "scope", "node_ids"],
+      "properties": {
+        "domain_id": { "type": "string", "minLength": 1 },
+        "vendor": { "$ref": "#/$defs/Vendor" },
+        "interconnect_kind": { "type": "string", "minLength": 1 },
+        "collective_stack": { "type": "string", "minLength": 1 },
+        "scope": { "type": "string", "enum": ["intra_node", "inter_node"] },
+        "mtu": { "type": "integer", "minimum": 0 },
+        "node_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "NodeConfig": {
+      "type": "object",
+      "required": [
+        "node_id",
+        "display_name",
+        "provider",
+        "region",
+        "vendor",
+        "sku",
+        "arch",
+        "device_count",
+        "hbm_gib_per_device",
+        "fabric_domain_id",
+        "hypervisor",
+        "cost"
+      ],
+      "properties": {
+        "node_id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string", "minLength": 1 },
+        "provider": { "type": "string", "minLength": 1 },
+        "region": { "type": "string", "minLength": 1 },
+        "vendor": { "$ref": "#/$defs/Vendor" },
+        "sku": { "type": "string", "minLength": 1 },
+        "arch": { "type": "string", "minLength": 1 },
+        "device_count": { "type": "integer", "minimum": 1 },
+        "hbm_gib_per_device": { "type": "number", "exclusiveMinimum": 0 },
+        "fabric_domain_id": { "type": "string", "minLength": 1 },
+        "tailscale_ip": { "type": "string" },
+        "ssh_host": { "type": "string" },
+        "hypervisor": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "$ref": "#/$defs/HypervisorKind" },
+            "stack_config_ref": { "type": "string" },
+            "partition_summary": { "type": "string" }
+          }
+        },
+        "cost": {
+          "type": "object",
+          "required": ["cost_tier"],
+          "properties": {
+            "cost_tier": { "$ref": "#/$defs/CostTier" },
+            "hourly_usd": { "type": ["number", "null"], "minimum": 0 },
+            "pricing_source": { "type": "string" }
+          }
+        }
+      }
+    },
+    "SliceConfig": {
+      "type": "object",
+      "required": [
+        "slice_id",
+        "node_id",
+        "endpoint",
+        "health_path",
+        "metrics_path",
+        "telemetry_adapter",
+        "hbm_budget_gib",
+        "max_context_tokens",
+        "use_patch",
+        "parallelism",
+        "hardware_slice"
+      ],
+      "properties": {
+        "slice_id": { "type": "string", "minLength": 1 },
+        "node_id": { "type": "string", "minLength": 1 },
+        "hypervisor_ref_id": { "type": "string" },
+        "endpoint": { "type": "string", "pattern": "^https?://" },
+        "health_path": { "type": "string", "pattern": "^/" },
+        "metrics_path": { "type": "string", "pattern": "^/" },
+        "telemetry_adapter": { "$ref": "#/$defs/TelemetryAdapter" },
+        "api_key_env": { "type": "string" },
+        "serving_role": { "type": "string", "enum": ["", "unified", "prefill", "decode"] },
+        "kv_transfer_domain": { "type": "string" },
+        "hbm_budget_gib": { "type": "number", "exclusiveMinimum": 0 },
+        "max_context_tokens": { "type": "integer", "minimum": 1 },
+        "max_queue_ref": { "type": "integer", "minimum": 0 },
+        "weight": { "type": "integer", "minimum": 0 },
+        "use_patch": { "type": "boolean" },
+        "parallelism": {
+          "type": "object",
+          "required": ["tp", "pp", "ep", "dp"],
+          "properties": {
+            "tp": { "type": "integer", "minimum": 1 },
+            "pp": { "type": "integer", "minimum": 1 },
+            "ep": { "type": "integer", "minimum": 1 },
+            "dp": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "hardware_slice": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "type": "string", "minLength": 1 },
+            "gpu_indices": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+            "numa_node": { "type": ["integer", "null"], "minimum": 0, "maximum": 7 },
+            "mig_profile": { "type": "string" },
+            "mig_slice_id": { "type": "string" },
+            "mps_active_thread_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+            "mps_pinned_mem_limit_gib": { "type": "number", "minimum": 0 },
+            "compute_mode": { "type": "string" },
+            "memory_mode": { "type": "string" },
+            "xcd_slice_indices": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+            "chips": { "type": "integer", "minimum": 1 },
+            "lnc_config": { "type": "integer", "minimum": 1 },
+            "visible_lnc_cores": { "type": "string" },
+            "interstage_transport": { "type": "string" },
+            "tpu_chips": { "type": "integer", "minimum": 1 },
+            "topology_slice": { "type": "string" }
+          }
+        }
+      }
+    },
+    "PoolConfig": {
+      "type": "object",
+      "required": [
+        "pool_id",
+        "model_id",
+        "role",
+        "sla_tier",
+        "vendor",
+        "fabric_domain_id",
+        "weight_dtype",
+        "require_native_quant",
+        "engine",
+        "patch_mode",
+        "cost_tier",
+        "priority",
+        "slices"
+      ],
+      "properties": {
+        "pool_id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string" },
+        "model_id": { "type": "string", "minLength": 1 },
+        "upstream_model_id": { "type": "string" },
+        "hf_repo": { "type": "string" },
+        "role": { "type": "string", "minLength": 1 },
+        "sla_tier": { "$ref": "#/$defs/SLATier" },
+        "vendor": { "$ref": "#/$defs/Vendor" },
+        "fabric_domain_id": { "type": "string", "minLength": 1 },
+        "weight_dtype": { "$ref": "#/$defs/QuantFormat" },
+        "require_native_quant": { "type": "boolean" },
+        "engine": {
+          "type": "string",
+          "enum": ["sglang", "vllm", "vllm-neuron", "nxdi_custom", "jetstream", "generic"]
+        },
+        "patch_mode": { "$ref": "#/$defs/PatchMode" },
+        "patch_env_var": { "type": "string" },
+        "cost_tier": { "$ref": "#/$defs/CostTier" },
+        "priority": { "type": "integer", "minimum": 1 },
+        "slices": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/SliceConfig" }
+        }
+      }
+    },
+    "ModelConfig": {
+      "type": "object",
+      "required": ["model_id", "default_sla_tier", "pool_ids"],
+      "properties": {
+        "model_id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string" },
+        "aliases": { "type": "array", "items": { "type": "string" } },
+        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "default_sla_tier": { "$ref": "#/$defs/SLATier" },
+        "pool_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "api_protocols": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/APIProtocol" }
+        }
+      }
+    },
+    "NodeFragment": {
+      "type": "object",
+      "required": ["schema_version", "fabric_domains", "nodes", "pools", "models"],
+      "properties": {
+        "schema_version": { "const": "magic-box-node/v1" },
+        "fabric_domains": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/FabricDomainConfig" }
+        },
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/NodeConfig" }
+        },
+        "pools": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/PoolConfig" }
+        },
+        "models": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ModelConfig" }
+        }
+      }
+    },
+    "StandaloneMeshConfig": {
+      "type": "object",
+      "required": [
+        "apiVersion",
+        "kind",
+        "metadata",
+        "network",
+        "routing",
+        "telemetry",
+        "circuit_breaker",
+        "canary",
+        "fabric_domains",
+        "nodes",
+        "pools",
+        "models"
+      ],
+      "properties": {
+        "apiVersion": { "const": "magic-box-mesh/v1" },
+        "kind": { "const": "MeshConfig" },
+        "metadata": { "type": "object" },
+        "network": { "type": "object" },
+        "routing": { "type": "object" },
+        "telemetry": { "type": "object" },
+        "circuit_breaker": { "type": "object" },
+        "canary": { "type": "object" },
+        "fabric_domains": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/FabricDomainConfig" }
+        },
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/NodeConfig" }
+        },
+        "pools": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/PoolConfig" }
+        },
+        "models": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ModelConfig" }
+        }
+      }
+    }
+  }
+}

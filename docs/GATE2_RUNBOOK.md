@@ -1,6 +1,6 @@
 # Gate-2 Multi-Vendor Bare-Metal Silicon Validation Runbook
 
-This runbook governs the staged transition of **`magic-box-mesh`** (`v0.1.0-gate1`) from **Gate 1 (CPU-only offline pure-Go CI)** to **Gate 2 (live multi-vendor bare-metal silicon)** uniting **NVIDIA Brev (`cuda-magic-box`)**, **AMD Developer Cloud (`rocm-magic-box`)**, and **AWS EC2 `trn2.48xlarge` (`nki-magic-box`)** over a private **Tailscale Tailnet (`100.64.0.0/10`)** with zero Kubernetes.
+This runbook governs the staged transition of **`magic-box-mesh`** (`v0.1.1-gate1`) from **Gate 1 (CPU-only offline pure-Go CI)** to **Gate 2 (live multi-vendor bare-metal silicon)** uniting **NVIDIA Brev (`cuda-magic-box`)**, **AMD Developer Cloud (`rocm-magic-box`)**, and **AWS EC2 `trn2.48xlarge` (`nki-magic-box`)** over a private **Tailscale Tailnet (`100.64.0.0/10`)** with zero Kubernetes.
 
 > **Fail-Fast Spend & Empirical Honesty Discipline:** Complete all Phase 0 offline validation, static binary compilation, and deployment emission locally at `$0` accelerator spend before provisioning any billed GPU or Trainium instance. Always validate control-plane wiring with `--load-format dummy` or compact smoke weights before downloading multi-hundred-GB checkpoints. Archive every machine-readable JSON/CSV log off-instance and terminate cloud nodes immediately after each phase. Never hand-transcribe or extrapolate unmeasured `tok/s`, TTFT, TPOT, or ITL values.
 
@@ -71,9 +71,15 @@ Execute every offline Gate-1 check and generate reproducible deployment bundles 
 2. **Join Router & Bare-Metal Worker Nodes Without Embedding Secrets:**
    Inject a short-lived, tagged ephemeral Tailscale auth key via environment variable (never commit keys into scripts or YAML):
    ```bash
-   # On the router host (tag:magic-box-mesh) and each worker host (tag:magic-box-worker):
    export TS_AUTHKEY="<ephemeral-tailscale-auth-key-from-secret-manager>"
-   bash ./deploy_gate2/3vendor/tailscale_up.sh
+
+   # On the router host (tag:magic-box-mesh):
+   bash ./deploy_gate2/3vendor/tailscale_up.sh router
+   tailscale ip -4
+
+   # On each bare-metal worker host (tag:magic-box-worker), pass its exact node_id:
+   # e.g. brev-b300-01, brev-h100nvl-01, amd-mi355x-01, amd-mi355x-cpx-01, aws-trn2-01, aws-trn2-02
+   bash ./deploy_gate2/3vendor/tailscale_up.sh worker <node_id>
    tailscale ip -4
    ```
 
@@ -141,7 +147,8 @@ Confirm all 8 checks pass (`status == "PASS"`):
 sudo install -m 0755 build/magic-box-mesh-linux-amd64 /usr/local/bin/magic-box-mesh
 sudo install -d -m 0750 /etc/magic-box-mesh
 sudo install -m 0640 deploy_gate2/3vendor/mesh.yaml /etc/magic-box-mesh/mesh.yaml
-# Write runtime env secrets to /etc/magic-box-mesh/mesh.env (mode 0600)
+# Copy .env.mesh.example -> .env.mesh, fill runtime secrets, and install mode 0600:
+sudo install -m 0600 deploy_gate2/3vendor/.env.mesh /etc/magic-box-mesh/.env.mesh
 sudo install -m 0644 deploy_gate2/3vendor/magic-box-mesh.service /etc/systemd/system/magic-box-mesh.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now magic-box-mesh.service
@@ -149,9 +156,11 @@ sudo systemctl enable --now magic-box-mesh.service
 
 **Option B — Distroless Docker Compose:**
 ```bash
-cp deploy_gate2/3vendor/.env.mesh.example deploy_gate2/3vendor/.env
-# Edit .env with runtime secrets (chmod 600 .env)
-docker compose -f deploy_gate2/3vendor/docker-compose.mesh.yml up -d
+cp deploy_gate2/3vendor/.env.mesh.example deploy_gate2/3vendor/.env.mesh
+chmod 600 deploy_gate2/3vendor/.env.mesh
+# Populate runtime secrets inside deploy_gate2/3vendor/.env.mesh (never commit)
+docker compose -f deploy_gate2/3vendor/docker-compose.mesh.yml \
+  --env-file deploy_gate2/3vendor/.env.mesh up -d
 ```
 
 ### 3.4 Verify Live Operational State & Plane Isolation
@@ -160,9 +169,10 @@ docker compose -f deploy_gate2/3vendor/docker-compose.mesh.yml up -d
 # 1. Built-in distroless liveness check
 /usr/local/bin/magic-box-mesh healthcheck --url http://127.0.0.1:9090/healthz --timeout 3s
 
-# 2. Confirm transition LOADING -> STEADY on Admin Plane
+# 2. Confirm transition LOADING -> STEADY on Admin Plane (authenticated when admin_api_key_env is set)
 curl -fsS http://127.0.0.1:9090/readyz
-curl -fsS http://127.0.0.1:9090/admin/v1/state > reports/gate2/phase3_steady_state.json
+curl -fsS -H "X-Admin-API-Key: ${MAGIC_BOX_ADMIN_API_KEY}" \
+  http://127.0.0.1:9090/admin/v1/state > reports/gate2/phase3_steady_state.json
 
 # 3. Verify Data Plane serves /v1/models and strictly returns HTTP 404 on /metrics and /admin/*
 curl -fsS -H "Authorization: Bearer ${MESH_API_KEY}" \
@@ -170,8 +180,10 @@ curl -fsS -H "Authorization: Bearer ${MESH_API_KEY}" \
 curl -s -o /dev/null -w "%{http_code}\n" "http://<router-tailscale-ip>:8080/metrics"        # Expect 404
 curl -s -o /dev/null -w "%{http_code}\n" "http://<router-tailscale-ip>:8080/admin/v1/state" # Expect 404
 
-# 4. Verify mutating admin endpoints reject unauthenticated requests (Expect 401)
+# 4. Verify admin endpoints reject unauthenticated requests (Expect 401)
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:9090/admin/v1/state              # Expect 401
 curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:9090/admin/v1/drain       # Expect 401
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:9090/admin/v1/reload      # Expect 401
 ```
 
 ---

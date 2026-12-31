@@ -98,6 +98,7 @@ type ExperimentStatus struct {
 	State                ExperimentState    `json:"state"`
 	EffectiveSplitPct    float64            `json:"effective_split_pct"`
 	EffectiveShadowPct   float64            `json:"effective_shadow_pct"`
+	RollbackAction       string             `json:"rollback_action,omitempty"`
 	RollbackReason       string             `json:"rollback_reason,omitempty"`
 	RolledBackAt         time.Time          `json:"rolled_back_at,omitempty"`
 	BaselineSamples      int                `json:"baseline_samples"`
@@ -106,11 +107,16 @@ type ExperimentStatus struct {
 	CanaryErrorRatePct   float64            `json:"canary_error_rate_pct"`
 	BaselineAvgTTFTMs    float64            `json:"baseline_avg_ttft_ms"`
 	CanaryAvgTTFTMs      float64            `json:"canary_avg_ttft_ms"`
+	BaselineP95TTFTMs    float64            `json:"baseline_p95_ttft_ms"`
+	CanaryP95TTFTMs      float64            `json:"canary_p95_ttft_ms"`
 	BaselineAvgTBTMs     float64            `json:"baseline_avg_tbt_ms"`
 	CanaryAvgTBTMs       float64            `json:"canary_avg_tbt_ms"`
+	BaselineP95TBTMs     float64            `json:"baseline_p95_tbt_ms"`
+	CanaryP95TBTMs       float64            `json:"canary_p95_tbt_ms"`
 	CanaryZombieTrips    int                `json:"canary_zombie_trips"`
 	ShadowDispatched     int64              `json:"shadow_dispatched"`
 	ShadowDropped        int64              `json:"shadow_dropped"`
+	ShadowPanics         int64              `json:"shadow_panics"`
 }
 
 // CanaryController manages canary traffic splitting, sticky latched auto-rollback,

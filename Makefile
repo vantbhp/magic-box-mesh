@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-VERSION ?= v0.1.0-gate1
+VERSION ?= v0.1.1-gate1
 GIT_SHA ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 BUILD_DIR ?= build
@@ -52,4 +52,4 @@ gate1:
 	bash ./scripts/run_gate1.sh
 
 clean:
-	rm -rf $(BUILD_DIR) reports
+	rm -rf $(BUILD_DIR) reports scripts/__pycache__

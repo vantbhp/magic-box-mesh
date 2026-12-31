@@ -11,7 +11,7 @@ metadata:
   environment: production
   preset: flamo_heterogeneous_3vendor
   owner: flamo-infra
-  revision: v0.1.0-gate1
+  revision: v0.1.1-gate1
   labels:
     topology: 3vendor-bare-metal
     hypervisors: cuda-rocm-nki
@@ -234,7 +234,7 @@ nodes:
     ssh_host: "amd-mi355x-cpx-01.flamo.ts.net"
     hypervisor:
       kind: rocm-magic-box
-      stack_config_ref: "rocm-magic-box/presets/single_mi355x_cpx_multitenant.yaml"
+      stack_config_ref: "rocm-magic-box/configs/stacks/single_mi355x_cpx_multitenant.yaml"
       partition_summary: "CPX+NPS4_8x36GiB"
     cost:
       cost_tier: economy
@@ -312,7 +312,7 @@ pools:
         hbm_budget_gib: 1074.36
         max_context_tokens: 131072
         use_patch: true
-        parallelism: { tp: 4, pp: 1, ep: 4, dp: 1 }
+        parallelism: { tp: 4, pp: 1, ep: 4, dp: 4 }
         hardware_slice:
           kind: nvidia_exclusive
           gpu_indices: [0, 1, 2, 3]

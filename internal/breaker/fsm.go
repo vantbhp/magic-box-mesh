@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,7 +62,8 @@ type sliceBreaker struct {
 	state              State
 	consecutiveZombies int
 	consecutive5xx     int
-	tripCount          int
+	tripCount          int // Monotonic cumulative trips (never reset for Prometheus counter contract)
+	consecutiveTrips   int // Backoff counter (reset on CLOSED recovery or Reset)
 	halfOpenSuccesses  int
 	lastTripReason     string
 	lastTransitionAt   time.Time
@@ -143,11 +145,13 @@ type FSMManager struct {
 	successThreshold        int
 	probeInterval           time.Duration
 	probeLeaseTTL           time.Duration
+	ejectScope              string
 
 	now           func() time.Time
 	httpClient    *http.Client
 	ownsTransport bool
 	probeTargets  map[string]ProbeTarget
+	topology      map[string]SliceTopology
 
 	mu          sync.Mutex
 	slices      map[string]*sliceBreaker
@@ -260,6 +264,11 @@ func NewManager(cfg planner.CircuitBreakerConfig, sliceIDs []string, opts ...Opt
 		probeLeaseTTL = minProbeLeaseTTL
 	}
 
+	ejectScope := strings.ToLower(strings.TrimSpace(cfg.EjectScope))
+	if ejectScope != "gpu" && ejectScope != "node" {
+		ejectScope = "slice"
+	}
+
 	m := &FSMManager{
 		enabled:                 enabled,
 		consecutiveStallsToTrip: consecutiveStalls,
@@ -278,6 +287,7 @@ func NewManager(cfg planner.CircuitBreakerConfig, sliceIDs []string, opts ...Opt
 		successThreshold:        successThreshold,
 		probeInterval:           probeInterval,
 		probeLeaseTTL:           probeLeaseTTL,
+		ejectScope:              ejectScope,
 		now:                     time.Now,
 		slices:                  make(map[string]*sliceBreaker, len(sliceIDs)),
 	}
@@ -290,6 +300,7 @@ func NewManager(cfg planner.CircuitBreakerConfig, sliceIDs []string, opts ...Opt
 
 	if m.httpClient == nil {
 		tr := &http.Transport{
+			Proxy:                 nil,
 			DisableCompression:    true,
 			MaxIdleConns:          32,
 			MaxIdleConnsPerHost:   4,
@@ -420,9 +431,12 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 		return
 	}
 
+	type tripNotification struct {
+		sliceID string
+		reason  string
+	}
 	var (
-		tripped  bool
-		reason   string
+		trips    []tripNotification
 		onTripFn func(string, string)
 	)
 
@@ -439,6 +453,14 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 	}
 	s.pruneExpiredLeases(now)
 
+	recordTrips := func(reason string) {
+		tripped := m.tripOpenWithScopeLocked(s, now, reason)
+		for _, tr := range tripped {
+			trips = append(trips, tripNotification{sliceID: tr.sliceID, reason: tr.reason})
+		}
+		onTripFn = m.onTrip
+	}
+
 	switch outcome.Kind {
 	case OutcomeSuccess:
 		switch s.state {
@@ -452,7 +474,7 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 			s.halfOpenSuccesses++
 			if s.halfOpenSuccesses >= m.successThreshold {
 				s.state = StateClosed
-				s.tripCount = 0
+				s.consecutiveTrips = 0
 				s.halfOpenSuccesses = 0
 				s.lastTripReason = ""
 				s.openUntil = time.Time{}
@@ -472,21 +494,12 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 			winZombies, winOutcomes := s.windowTotals(now)
 			switch {
 			case s.consecutiveZombies >= m.consecutiveStallsToTrip:
-				reason = fmt.Sprintf("consecutive_%s:%d", outcome.Kind, s.consecutiveZombies)
-				m.tripOpenLocked(s, now, reason)
-				tripped = true
-				onTripFn = m.onTrip
+				recordTrips(fmt.Sprintf("consecutive_%s:%d", outcome.Kind, s.consecutiveZombies))
 			case winOutcomes >= m.minWindowSamples && float64(winZombies)/float64(winOutcomes) >= m.zombieRateThreshold:
-				reason = fmt.Sprintf("window_zombie_rate:%d/%d", winZombies, winOutcomes)
-				m.tripOpenLocked(s, now, reason)
-				tripped = true
-				onTripFn = m.onTrip
+				recordTrips(fmt.Sprintf("window_zombie_rate:%d/%d", winZombies, winOutcomes))
 			}
 		case StateHalfOpen:
-			reason = fmt.Sprintf("half_open_%s", outcome.Kind)
-			m.tripOpenLocked(s, now, reason)
-			tripped = true
-			onTripFn = m.onTrip
+			recordTrips(fmt.Sprintf("half_open_%s", outcome.Kind))
 		case StateOpen, StateDraining:
 			// Already isolated.
 		}
@@ -496,16 +509,10 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 		case StateClosed:
 			s.consecutive5xx++
 			if s.consecutive5xx >= m.consecutive5xxToTrip {
-				reason = fmt.Sprintf("consecutive_%s:%d", outcome.Kind, s.consecutive5xx)
-				m.tripOpenLocked(s, now, reason)
-				tripped = true
-				onTripFn = m.onTrip
+				recordTrips(fmt.Sprintf("consecutive_%s:%d", outcome.Kind, s.consecutive5xx))
 			}
 		case StateHalfOpen:
-			reason = fmt.Sprintf("half_open_%s", outcome.Kind)
-			m.tripOpenLocked(s, now, reason)
-			tripped = true
-			onTripFn = m.onTrip
+			recordTrips(fmt.Sprintf("half_open_%s", outcome.Kind))
 		case StateOpen, StateDraining:
 			// Already isolated.
 		}
@@ -513,20 +520,86 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 
 	m.mu.Unlock()
 
-	if tripped && onTripFn != nil {
-		onTripFn(sliceID, reason)
+	if onTripFn != nil {
+		for _, tr := range trips {
+			onTripFn(tr.sliceID, tr.reason)
+		}
 	}
+}
+
+type scopeTrip struct {
+	sliceID string
+	reason  string
 }
 
 func (m *FSMManager) tripOpenLocked(s *sliceBreaker, now time.Time, reason string) {
 	s.tripCount++
-	cooldown := m.computeCooldown(s.tripCount)
+	s.consecutiveTrips++
+	cooldown := m.computeCooldown(s.consecutiveTrips)
 	s.state = StateOpen
 	s.openUntil = now.Add(cooldown)
 	s.lastTransitionAt = now
 	s.lastTripReason = reason
 	s.halfOpenSuccesses = 0
 	clear(s.activeLeases)
+}
+
+func (m *FSMManager) tripOpenWithScopeLocked(s *sliceBreaker, now time.Time, reason string) []scopeTrip {
+	m.tripOpenLocked(s, now, reason)
+	out := []scopeTrip{{sliceID: s.sliceID, reason: reason}}
+
+	if m.ejectScope != "gpu" && m.ejectScope != "node" {
+		return out
+	}
+	srcTopo, ok := m.topology[s.sliceID]
+	if !ok || srcTopo.NodeID == "" {
+		return out
+	}
+
+	// Deterministic sibling traversal by slice_id.
+	siblingIDs := make([]string, 0, len(m.slices))
+	for id := range m.slices {
+		if id != s.sliceID {
+			siblingIDs = append(siblingIDs, id)
+		}
+	}
+	slices.Sort(siblingIDs)
+
+	for _, sibID := range siblingIDs {
+		sib := m.slices[sibID]
+		if sib.state == StateOpen || sib.state == StateDraining {
+			continue
+		}
+		sibTopo, hasTopo := m.topology[sibID]
+		if !hasTopo || sibTopo.NodeID != srcTopo.NodeID {
+			continue
+		}
+		shouldCascade := false
+		if m.ejectScope == "node" {
+			shouldCascade = true
+		} else if m.ejectScope == "gpu" && sharesAnyGPU(srcTopo.GPUIndices, sibTopo.GPUIndices) {
+			shouldCascade = true
+		}
+		if !shouldCascade {
+			continue
+		}
+		sibReason := fmt.Sprintf("%s_eject_cascade:%s:%s", m.ejectScope, s.sliceID, reason)
+		m.tripOpenLocked(sib, now, sibReason)
+		out = append(out, scopeTrip{sliceID: sibID, reason: sibReason})
+	}
+	return out
+}
+
+func sharesAnyGPU(a, b []int) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for _, x := range a {
+		if slices.Contains(b, x) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *FSMManager) computeCooldown(tripCount int) time.Duration {
@@ -571,12 +644,38 @@ func (m *FSMManager) LastTelemetry(sliceID string) (TelemetrySample, bool) {
 
 // ProbeTargetsFromPools builds a ProbeTarget map from configured pools and slices.
 func ProbeTargetsFromPools(pools []planner.PoolConfig) map[string]ProbeTarget {
+	return buildProbeTargets(pools, nil)
+}
+
+// ProbeTargetsFromConfig builds a ProbeTarget map enriched with each model's declared
+// api_protocols so embedding-only and Anthropic-only slices probe their native endpoints.
+func ProbeTargetsFromConfig(cfg *planner.MeshConfig) map[string]ProbeTarget {
+	if cfg == nil {
+		return nil
+	}
+	modelProtocols := make(map[string][]string, len(cfg.Models))
+	for _, mod := range cfg.Models {
+		if len(mod.APIProtocols) > 0 {
+			cp := make([]string, len(mod.APIProtocols))
+			copy(cp, mod.APIProtocols)
+			modelProtocols[mod.ModelID] = cp
+		}
+	}
+	return buildProbeTargets(cfg.Pools, modelProtocols)
+}
+
+func buildProbeTargets(pools []planner.PoolConfig, modelProtocols map[string][]string) map[string]ProbeTarget {
 	targets := make(map[string]ProbeTarget)
 	for i := range pools {
 		pool := &pools[i]
 		modelID := pool.UpstreamModelID
 		if modelID == "" {
 			modelID = pool.ModelID
+		}
+		var protos []string
+		if modelProtocols != nil && len(modelProtocols[pool.ModelID]) > 0 {
+			protos = make([]string, len(modelProtocols[pool.ModelID]))
+			copy(protos, modelProtocols[pool.ModelID])
 		}
 		for j := range pool.Slices {
 			sl := &pool.Slices[j]
@@ -588,10 +687,82 @@ func ProbeTargetsFromPools(pools []planner.PoolConfig) map[string]ProbeTarget {
 				Endpoint:        sl.Endpoint,
 				UpstreamModelID: modelID,
 				APIKeyEnv:       sl.APIKeyEnv,
+				APIProtocols:    protos,
 			}
 		}
 	}
 	return targets
+}
+
+// SliceTopologyFromPools extracts node and GPU index membership per slice for eject_scope cascades.
+func SliceTopologyFromPools(pools []planner.PoolConfig) map[string]SliceTopology {
+	topo := make(map[string]SliceTopology)
+	for i := range pools {
+		for j := range pools[i].Slices {
+			sl := &pools[i].Slices[j]
+			if sl.SliceID == "" {
+				continue
+			}
+			var gpus []int
+			if len(sl.HardwareSlice.GPUIndices) > 0 {
+				gpus = make([]int, len(sl.HardwareSlice.GPUIndices))
+				copy(gpus, sl.HardwareSlice.GPUIndices)
+			}
+			topo[sl.SliceID] = SliceTopology{
+				SliceID:    sl.SliceID,
+				NodeID:     sl.NodeID,
+				GPUIndices: gpus,
+			}
+		}
+	}
+	return topo
+}
+
+// SyncSlices registers newly added slices and refreshes probe/topology metadata during
+// hot-reload while preserving existing slice breaker states and monotonic trip counters.
+func (m *FSMManager) SyncSlices(
+	cfg planner.CircuitBreakerConfig,
+	sliceIDs []string,
+	targets map[string]ProbeTarget,
+	topo map[string]SliceTopology,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := m.now()
+	if scope := strings.ToLower(strings.TrimSpace(cfg.EjectScope)); scope == "slice" || scope == "gpu" || scope == "node" {
+		m.ejectScope = scope
+	}
+	for _, id := range sliceIDs {
+		if id == "" {
+			continue
+		}
+		if _, exists := m.slices[id]; !exists {
+			m.slices[id] = &sliceBreaker{
+				sliceID:          id,
+				state:            StateClosed,
+				lastTransitionAt: now,
+				buckets:          make([]windowBucket, m.windowSec),
+				activeLeases:     make(map[uint64]time.Time, m.halfOpenMaxProbes),
+			}
+		}
+	}
+	if len(targets) > 0 {
+		if m.probeTargets == nil {
+			m.probeTargets = make(map[string]ProbeTarget, len(targets))
+		}
+		for id, t := range targets {
+			m.probeTargets[id] = t
+		}
+	}
+	if len(topo) > 0 {
+		if m.topology == nil {
+			m.topology = make(map[string]SliceTopology, len(topo))
+		}
+		for id, entry := range topo {
+			m.topology[id] = entry
+		}
+	}
 }
 
 // SetOnTrip registers a callback invoked outside the manager mutex whenever a slice
@@ -647,7 +818,8 @@ func (m *FSMManager) ForceDrain(sliceID string, reason string) error {
 	return nil
 }
 
-// Reset administratively restores sliceID to StateClosed and clears counters, backoff, and window history.
+// Reset administratively restores sliceID to StateClosed and clears consecutive/backoff
+// counters and window history while preserving the monotonic TripCount counter.
 func (m *FSMManager) Reset(sliceID string) error {
 	m.mu.Lock()
 	s, ok := m.slices[sliceID]
@@ -658,7 +830,7 @@ func (m *FSMManager) Reset(sliceID string) error {
 	s.state = StateClosed
 	s.consecutiveZombies = 0
 	s.consecutive5xx = 0
-	s.tripCount = 0
+	s.consecutiveTrips = 0
 	s.halfOpenSuccesses = 0
 	s.lastTripReason = ""
 	s.openUntil = time.Time{}
@@ -705,6 +877,7 @@ func (m *FSMManager) snapshotSliceLocked(s *sliceBreaker, now time.Time) SliceBr
 		WindowZombies:      winZombies,
 		WindowOutcomes:     winOutcomes,
 		TripCount:          s.tripCount,
+		ConsecutiveTrips:   s.consecutiveTrips,
 		HalfOpenInFlight:   len(s.activeLeases),
 		HalfOpenSuccesses:  s.halfOpenSuccesses,
 		LastTripReason:     s.lastTripReason,
@@ -839,12 +1012,45 @@ func (m *FSMManager) claimActiveProbes() []claimedProbe {
 	return claims
 }
 
+type probeProtocolKind uint8
+
+const (
+	probeProtocolOpenAI probeProtocolKind = iota
+	probeProtocolEmbeddings
+	probeProtocolAnthropic
+)
+
+func classifyProbeProtocol(protocols []string) probeProtocolKind {
+	if len(protocols) == 0 {
+		return probeProtocolOpenAI
+	}
+	hasChat := slices.Contains(protocols, "openai_chat") || slices.Contains(protocols, "openai_completions")
+	hasEmbed := slices.Contains(protocols, "openai_embeddings")
+	hasAnthropic := slices.Contains(protocols, "anthropic_messages")
+	if hasEmbed && !hasChat && !hasAnthropic {
+		return probeProtocolEmbeddings
+	}
+	if hasAnthropic && !hasChat {
+		return probeProtocolAnthropic
+	}
+	return probeProtocolOpenAI
+}
+
 func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeTarget, release func()) {
+	// Always release the HALF_OPEN probe lease ONLY AFTER m.RecordOutcome updates FSM state.
 	defer release()
 
-	payload, err := m.buildProbePayload(target.UpstreamModelID)
+	protoKind := classifyProbeProtocol(target.APIProtocols)
+	probePath := m.probeEndpointPath
+	switch protoKind {
+	case probeProtocolEmbeddings:
+		probePath = "/v1/embeddings"
+	case probeProtocolAnthropic:
+		probePath = "/v1/messages"
+	}
+
+	payload, err := m.buildProbePayload(target.UpstreamModelID, protoKind, probePath)
 	if err != nil {
-		release()
 		m.RecordOutcome(target.SliceID, RequestOutcome{
 			Kind:       OutcomeTransportError,
 			ObservedAt: m.now(),
@@ -854,7 +1060,6 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 
 	parsedBase, err := url.Parse(target.Endpoint)
 	if err != nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") || parsedBase.Host == "" || parsedBase.User != nil {
-		release()
 		m.RecordOutcome(target.SliceID, RequestOutcome{
 			Kind:       OutcomeTransportError,
 			ObservedAt: m.now(),
@@ -862,13 +1067,12 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 		return
 	}
 
-	probeURL := strings.TrimRight(target.Endpoint, "/") + "/" + strings.TrimLeft(m.probeEndpointPath, "/")
+	probeURL := strings.TrimRight(target.Endpoint, "/") + "/" + strings.TrimLeft(probePath, "/")
 	probeCtx, cancel := context.WithTimeout(parentCtx, m.probeTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, probeURL, bytes.NewReader(payload))
 	if err != nil {
-		release()
 		m.RecordOutcome(target.SliceID, RequestOutcome{
 			Kind:       OutcomeTransportError,
 			ObservedAt: m.now(),
@@ -877,9 +1081,16 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	if protoKind == probeProtocolAnthropic {
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
 	if target.APIKeyEnv != "" {
 		if token := os.Getenv(target.APIKeyEnv); token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+			if protoKind == probeProtocolAnthropic {
+				req.Header.Set("x-api-key", token)
+			} else {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
 		}
 	}
 
@@ -894,7 +1105,6 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
 			kind = OutcomeTTFTZombie
 		}
-		release()
 		m.RecordOutcome(target.SliceID, RequestOutcome{
 			Kind:       kind,
 			ObservedAt: m.now(),
@@ -916,7 +1126,6 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
 			kind = OutcomeTBTZombie
 		}
-		release()
 		m.RecordOutcome(target.SliceID, RequestOutcome{
 			Kind:       kind,
 			StatusCode: resp.StatusCode,
@@ -927,7 +1136,6 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 
 	// Reject 3xx redirects (TRAP-08), 5xx errors, and non-200 responses.
 	if resp.StatusCode >= 500 {
-		release()
 		m.RecordOutcome(target.SliceID, RequestOutcome{
 			Kind:       OutcomeHTTP5xx,
 			StatusCode: resp.StatusCode,
@@ -936,7 +1144,6 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
-		release()
 		m.RecordOutcome(target.SliceID, RequestOutcome{
 			Kind:       OutcomeTransportError,
 			StatusCode: resp.StatusCode,
@@ -946,8 +1153,7 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 	}
 
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !validateProbeResponse(contentType, body) {
-		release()
+	if !validateProbeResponse(contentType, body, protoKind) {
 		m.RecordOutcome(target.SliceID, RequestOutcome{
 			Kind:       OutcomeTBTZombie,
 			StatusCode: resp.StatusCode,
@@ -956,7 +1162,6 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 		return
 	}
 
-	release()
 	m.RecordOutcome(target.SliceID, RequestOutcome{
 		Kind:       OutcomeSuccess,
 		StatusCode: resp.StatusCode,
@@ -965,8 +1170,36 @@ func (m *FSMManager) executeActiveProbe(parentCtx context.Context, target ProbeT
 	})
 }
 
-func (m *FSMManager) buildProbePayload(modelID string) ([]byte, error) {
-	if strings.HasSuffix(m.probeEndpointPath, "/completions") && !strings.HasSuffix(m.probeEndpointPath, "/chat/completions") {
+func (m *FSMManager) buildProbePayload(modelID string, protoKind probeProtocolKind, probePath string) ([]byte, error) {
+	if protoKind == probeProtocolEmbeddings {
+		body := struct {
+			Model string `json:"model,omitempty"`
+			Input string `json:"input"`
+		}{
+			Model: modelID,
+			Input: m.probePrompt,
+		}
+		return json.Marshal(body)
+	}
+
+	if protoKind == probeProtocolAnthropic {
+		type anthMessage struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}
+		body := struct {
+			Model     string        `json:"model,omitempty"`
+			MaxTokens int           `json:"max_tokens"`
+			Messages  []anthMessage `json:"messages"`
+		}{
+			Model:     modelID,
+			MaxTokens: m.probeMaxTokens,
+			Messages:  []anthMessage{{Role: "user", Content: m.probePrompt}},
+		}
+		return json.Marshal(body)
+	}
+
+	if strings.HasSuffix(probePath, "/completions") && !strings.HasSuffix(probePath, "/chat/completions") {
 		body := struct {
 			Model     string `json:"model,omitempty"`
 			Prompt    string `json:"prompt"`
@@ -1017,9 +1250,12 @@ type probeResponseBody struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
+	Data []struct {
+		Embedding []float64 `json:"embedding"`
+	} `json:"data"`
 }
 
-func validateProbeResponse(contentType string, body []byte) bool {
+func validateProbeResponse(contentType string, body []byte, protoKind probeProtocolKind) bool {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return false
 	}
@@ -1042,6 +1278,14 @@ func validateProbeResponse(contentType string, body []byte) bool {
 
 	var parsed probeResponseBody
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		return false
+	}
+	if protoKind == probeProtocolEmbeddings {
+		for i := range parsed.Data {
+			if len(parsed.Data[i].Embedding) > 0 {
+				return true
+			}
+		}
 		return false
 	}
 	for i := range parsed.Choices {

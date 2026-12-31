@@ -20,9 +20,73 @@ var (
 		netip.MustParsePrefix("172.16.0.0/12"),
 		netip.MustParsePrefix("192.168.0.0/16"),
 	}
-	ipv4LinkLocalPrefix = netip.MustParsePrefix("169.254.0.0/16")
-	ipv6LinkLocalPrefix = netip.MustParsePrefix("fe80::/10")
+	ipv4LinkLocalPrefix   = netip.MustParsePrefix("169.254.0.0/16")
+	ipv6LinkLocalPrefix   = netip.MustParsePrefix("fe80::/10")
+	awsIMDSv6Prefix       = netip.MustParsePrefix("fd00:ec2::254/128")
+	alibabaMetadataPrefix = netip.MustParsePrefix("100.100.100.200/32")
 )
+
+// IsBlockedMetadataOrLinkLocalIP reports whether addr (after Unmap) belongs to a cloud
+// instance metadata service or link-local range that must never be targeted by the mesh.
+func IsBlockedMetadataOrLinkLocalIP(addr netip.Addr) bool {
+	ip := addr.WithZone("").Unmap()
+	if !ip.IsValid() {
+		return false
+	}
+	return ipv4LinkLocalPrefix.Contains(ip) ||
+		ipv6LinkLocalPrefix.Contains(ip) ||
+		awsIMDSv6Prefix.Contains(ip) ||
+		alibabaMetadataPrefix.Contains(ip) ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast()
+}
+
+// IsEndpointMetadataOrLinkLocal reports whether endpointURL targets a blocked cloud
+// metadata or link-local IP (169.254.0.0/16, fe80::/10, fd00:ec2::254, 100.100.100.200).
+func IsEndpointMetadataOrLinkLocal(endpointURL string) (bool, netip.Addr, error) {
+	u, err := url.Parse(strings.TrimSpace(endpointURL))
+	if err != nil {
+		return false, netip.Addr{}, fmt.Errorf("invalid endpoint URL %q: %w", endpointURL, err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false, netip.Addr{}, fmt.Errorf("endpoint URL %q has empty host", endpointURL)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return false, netip.MustParseAddr("127.0.0.1"), nil
+	}
+	addr, parseErr := netip.ParseAddr(host)
+	if parseErr != nil {
+		// Non-literal hostnames are checked separately by AllowedCIDRs / endpoint validation.
+		return false, netip.Addr{}, nil
+	}
+	ip := addr.WithZone("").Unmap()
+	return IsBlockedMetadataOrLinkLocalIP(ip), ip, nil
+}
+
+// ValidateProbePath verifies that a health or metrics path starts with '/' and contains
+// no path traversal (".."), query ('?'), fragment ('#'), userinfo ('@'), whitespace, or
+// ASCII control characters.
+func ValidateProbePath(rawPath string) error {
+	if rawPath == "" {
+		return fmt.Errorf("probe path must not be empty")
+	}
+	if !strings.HasPrefix(rawPath, "/") {
+		return fmt.Errorf("probe path %q must start with '/'", rawPath)
+	}
+	if strings.Contains(rawPath, "..") {
+		return fmt.Errorf("probe path %q must not contain '..' path traversal", rawPath)
+	}
+	if strings.ContainsAny(rawPath, "?#@ \t\r\n") {
+		return fmt.Errorf("probe path %q contains forbidden character (?, #, @, or whitespace)", rawPath)
+	}
+	for i := 0; i < len(rawPath); i++ {
+		if rawPath[i] < 0x20 || rawPath[i] == 0x7f {
+			return fmt.Errorf("probe path %q contains forbidden control character 0x%02x", rawPath, rawPath[i])
+		}
+	}
+	return nil
+}
 
 // ClassifyIP classifies a normalized netip.Addr (after Unmap) into an AddrClass.
 func ClassifyIP(addr netip.Addr) AddrClass {
@@ -36,8 +100,7 @@ func ClassifyIP(addr netip.Addr) AddrClass {
 	if ip.IsLoopback() {
 		return AddrClassLoopback
 	}
-	if ipv4LinkLocalPrefix.Contains(ip) || ipv6LinkLocalPrefix.Contains(ip) ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+	if IsBlockedMetadataOrLinkLocalIP(ip) {
 		return AddrClassLinkLocal
 	}
 	if tailscaleCGNATPrefix.Contains(ip) {

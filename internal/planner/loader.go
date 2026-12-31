@@ -203,8 +203,8 @@ func ApplyDefaults(cfg *MeshConfig) {
 	if cfg.Routing.Normalization.KVHardCap == 0 {
 		cfg.Routing.Normalization.KVHardCap = 0.95
 	}
-	if cfg.Routing.Normalization.EpsilonTieBand == 0 {
-		cfg.Routing.Normalization.EpsilonTieBand = 0.02
+	if cfg.Routing.Normalization.EpsilonTieBand == nil {
+		cfg.Routing.Normalization.EpsilonTieBand = Float64Ptr(0.02)
 	}
 	if cfg.Routing.Normalization.CostTierScores == nil {
 		cfg.Routing.Normalization.CostTierScores = map[CostTier]float64{}
@@ -232,8 +232,8 @@ func ApplyDefaults(cfg *MeshConfig) {
 	if cfg.Routing.MaxRequestBodyBytes == 0 {
 		cfg.Routing.MaxRequestBodyBytes = DefaultMaxBodyBytes
 	}
-	if cfg.Routing.MaxPreFirstByteRetries == 0 {
-		cfg.Routing.MaxPreFirstByteRetries = 2
+	if cfg.Routing.MaxPreFirstByteRetries == nil {
+		cfg.Routing.MaxPreFirstByteRetries = IntPtr(2)
 	}
 	if cfg.Routing.UpstreamConnectTimeoutMs == 0 {
 		cfg.Routing.UpstreamConnectTimeoutMs = 2000

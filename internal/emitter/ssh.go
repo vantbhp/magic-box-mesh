@@ -30,6 +30,7 @@ type nodePoolBinding struct {
 	Engine       string
 	PatchMode    planner.PatchMode
 	PatchEnvVar  string
+	PatchValue   string
 	PatchBit     string
 	KillSwitch   string
 	SliceIDs     []string
@@ -165,6 +166,14 @@ func collectNodePoolBindings(cfg *planner.MeshConfig, node planner.NodeConfig) [
 			patchBit = "1"
 		}
 		patchEnv := resolvePoolPatchEnvVar(p, node)
+		patchValue := patchBit
+		if patchEnv == "NKI_KERNEL_POLICY" {
+			if p.PatchMode == planner.PatchSurgical {
+				patchValue = "nki_first"
+			} else {
+				patchValue = "fallback_only"
+			}
+		}
 		killSwitch := ""
 		if prof, ok := planner.LookupHardwareProfile(node.SKU); ok {
 			killSwitch = prof.PatchKillSwitchEnv
@@ -176,6 +185,7 @@ func collectNodePoolBindings(cfg *planner.MeshConfig, node planner.NodeConfig) [
 			Engine:       p.Engine,
 			PatchMode:    p.PatchMode,
 			PatchEnvVar:  patchEnv,
+			PatchValue:   patchValue,
 			PatchBit:     patchBit,
 			KillSwitch:   killSwitch,
 			SliceIDs:     sliceIDs,
@@ -195,7 +205,7 @@ func resolvePoolPatchEnvVar(p planner.PoolConfig, node planner.NodeConfig) strin
 	case planner.HypervisorROCm:
 		return "ROCM_BOX_USE_PATCH"
 	case planner.HypervisorNKI:
-		return "NKI_BOX_USE_PATCH"
+		return "NKI_KERNEL_POLICY"
 	case planner.HypervisorTPU:
 		return "TPU_BOX_USE_PATCH"
 	}
@@ -205,7 +215,7 @@ func resolvePoolPatchEnvVar(p planner.PoolConfig, node planner.NodeConfig) strin
 	case planner.VendorAMD:
 		return "ROCM_BOX_USE_PATCH"
 	case planner.VendorAWSNeuron:
-		return "NKI_BOX_USE_PATCH"
+		return "NKI_KERNEL_POLICY"
 	case planner.VendorGoogleTPU:
 		return "TPU_BOX_USE_PATCH"
 	default:
@@ -325,8 +335,8 @@ func renderDeploySSHScript(
 		for _, pb := range bindings {
 			fmt.Fprintf(&b, "# Pool %s (model=%s engine=%s patch_mode=%s slices=%s):\n",
 				pb.PoolID, pb.ModelID, pb.Engine, pb.PatchMode, strings.Join(pb.SliceIDs, ","))
-			fmt.Fprintf(&b, "#   export %s=%s USE_PATCH=%s\n", pb.PatchEnvVar, pb.PatchBit, pb.PatchBit)
-			exportTokens = append(exportTokens, fmt.Sprintf("%s=%s", pb.PatchEnvVar, pb.PatchBit))
+			fmt.Fprintf(&b, "#   export %s=%s USE_PATCH=%s\n", pb.PatchEnvVar, pb.PatchValue, pb.PatchBit)
+			exportTokens = append(exportTokens, fmt.Sprintf("%s=%s", pb.PatchEnvVar, pb.PatchValue))
 			if pb.KillSwitch != "" && pb.KillSwitch != pb.PatchEnvVar {
 				fmt.Fprintf(&b, "#   export %s=%s\n", pb.KillSwitch, pb.PatchMode)
 				exportTokens = append(exportTokens, fmt.Sprintf("%s=%s", pb.KillSwitch, pb.PatchMode))
@@ -367,6 +377,7 @@ func renderVerifyMeshScript(
 		SliceID   string
 		NodeID    string
 		HealthURL string
+		APIKeyEnv string
 	}
 	var targets []sliceHealthTarget
 	for _, p := range cfg.Pools {
@@ -387,6 +398,7 @@ func renderVerifyMeshScript(
 				SliceID:   sl.SliceID,
 				NodeID:    sl.NodeID,
 				HealthURL: base + healthPath,
+				APIKeyEnv: strings.TrimSpace(sl.APIKeyEnv),
 			})
 		}
 	}
@@ -414,16 +426,25 @@ func renderVerifyMeshScript(
 	b.WriteString("probe_http() {\n")
 	b.WriteString("  local label=\"$1\"\n")
 	b.WriteString("  local target_url=\"$2\"\n")
+	b.WriteString("  local api_key_env=\"${3:-}\"\n")
 	b.WriteString("  local mesh_bin=\"$(command -v magic-box-mesh || true)\"\n")
 	b.WriteString("  if [[ -n \"${mesh_bin}\" ]]; then\n")
-	b.WriteString("    if \"${mesh_bin}\" healthcheck --url \"${target_url}\" --timeout 5s; then\n")
+	b.WriteString("    local hc_args=(healthcheck --url \"${target_url}\" --timeout 5s)\n")
+	b.WriteString("    if [[ -n \"${api_key_env}\" ]]; then\n")
+	b.WriteString("      hc_args+=(--bearer-env \"${api_key_env}\")\n")
+	b.WriteString("    fi\n")
+	b.WriteString("    if \"${mesh_bin}\" \"${hc_args[@]}\"; then\n")
 	b.WriteString("      echo \"PASS  ${label} (${target_url})\"\n")
 	b.WriteString("      return 0\n")
 	b.WriteString("    fi\n")
 	b.WriteString("  else\n")
 	b.WriteString("    local curl_bin=\"$(command -v curl || true)\"\n")
 	b.WriteString("    local probe_body=\"\"\n")
-	b.WriteString("    if [[ -n \"${curl_bin}\" ]] && probe_body=\"$(\"${curl_bin}\" --fail --silent --show-error --max-time 5 \"${target_url}\")\"; then\n")
+	b.WriteString("    local curl_args=(--fail --silent --show-error --max-time 5)\n")
+	b.WriteString("    if [[ -n \"${api_key_env}\" && -n \"${!api_key_env:-}\" ]]; then\n")
+	b.WriteString("      curl_args+=(-H \"Authorization: Bearer ${!api_key_env}\")\n")
+	b.WriteString("    fi\n")
+	b.WriteString("    if [[ -n \"${curl_bin}\" ]] && probe_body=\"$(\"${curl_bin}\" \"${curl_args[@]}\" \"${target_url}\")\"; then\n")
 	b.WriteString("      : \"${probe_body}\"\n")
 	b.WriteString("      echo \"PASS  ${label} (${target_url})\"\n")
 	b.WriteString("      return 0\n")
@@ -434,14 +455,15 @@ func renderVerifyMeshScript(
 	b.WriteString("}\n\n")
 
 	b.WriteString("echo \"==> Verifying router admin health endpoints\"\n")
-	b.WriteString("probe_http \"router:healthz\" \"${ADMIN_BASE_URL}/healthz\"\n")
-	b.WriteString("probe_http \"router:readyz\" \"${ADMIN_BASE_URL}/readyz\"\n\n")
+	b.WriteString("probe_http \"router:healthz\" \"${ADMIN_BASE_URL}/healthz\" \"\"\n")
+	b.WriteString("probe_http \"router:readyz\" \"${ADMIN_BASE_URL}/readyz\" \"\"\n\n")
 
 	b.WriteString("echo \"==> Verifying backend inference slices (sorted by slice_id)\"\n")
 	for _, t := range targets {
-		fmt.Fprintf(&b, "probe_http %s %s\n",
+		fmt.Fprintf(&b, "probe_http %s %s %s\n",
 			shellQuote(fmt.Sprintf("slice:%s@%s", t.SliceID, t.NodeID)),
 			shellQuote(t.HealthURL),
+			shellQuote(t.APIKeyEnv),
 		)
 	}
 	b.WriteString("\n")

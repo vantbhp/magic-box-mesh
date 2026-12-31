@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -300,6 +301,8 @@ func (idx *ShardedPrefixIndex) Lookup(keys []BlockHash, candidateSliceIDs []stri
 			shard.mu.Unlock()
 			break
 		}
+		// Maintain monotonic LRU+TTL order so sweepExpired never strands expired entries near head.
+		entry.lastSeen = nowNano
 		shard.moveToFrontLocked(entry)
 		slotsCopy := entry.slots
 		shard.mu.Unlock()
@@ -574,10 +577,12 @@ func (s *prefixShard) evictIfOverCapLocked() {
 	}
 }
 
-// boundedBuf accumulates canonical prefix bytes with an early-stop hard cap.
+// boundedBuf accumulates canonical prefix bytes with an early-stop hard cap
+// that never splits multi-byte UTF-8 runes across its boundary.
 type boundedBuf struct {
-	buf []byte
-	cap int
+	buf       []byte
+	cap       int
+	truncated bool
 }
 
 func newBoundedBuf(limit int) *boundedBuf {
@@ -589,36 +594,83 @@ func newBoundedBuf(limit int) *boundedBuf {
 }
 
 func (b *boundedBuf) full() bool {
-	return len(b.buf) >= b.cap
+	return b.truncated || len(b.buf) >= b.cap
 }
 
 func (b *boundedBuf) writeString(s string) {
+	if b.truncated {
+		return
+	}
 	rem := b.cap - len(b.buf)
 	if rem <= 0 {
+		b.truncated = true
 		return
 	}
 	if len(s) > rem {
-		s = s[:rem]
+		s = truncateUTF8String(s, rem)
+		b.buf = append(b.buf, s...)
+		b.truncated = true
+		return
 	}
 	b.buf = append(b.buf, s...)
 }
 
 func (b *boundedBuf) writeByte(c byte) {
-	if len(b.buf) >= b.cap {
+	if b.truncated || len(b.buf) >= b.cap {
+		b.truncated = true
 		return
 	}
 	b.buf = append(b.buf, c)
 }
 
 func (b *boundedBuf) writeBytes(p []byte) {
+	if b.truncated {
+		return
+	}
 	rem := b.cap - len(b.buf)
 	if rem <= 0 {
+		b.truncated = true
 		return
 	}
 	if len(p) > rem {
-		p = p[:rem]
+		p = truncateUTF8Bytes(p, rem)
+		b.buf = append(b.buf, p...)
+		b.truncated = true
+		return
 	}
 	b.buf = append(b.buf, p...)
+}
+
+// truncateUTF8Bytes returns the longest prefix of p with length <= maxBytes that
+// ends on a valid UTF-8 rune boundary (never splitting multi-byte Vietnamese/CJK runes).
+func truncateUTF8Bytes(p []byte, maxBytes int) []byte {
+	if len(p) <= maxBytes {
+		return p
+	}
+	if maxBytes <= 0 {
+		return p[:0]
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(p[end]) {
+		end--
+	}
+	return p[:end]
+}
+
+// truncateUTF8String returns the longest prefix of s with byte length <= maxBytes
+// that ends on a valid UTF-8 rune boundary.
+func truncateUTF8String(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 type prefixEnvelope struct {
@@ -837,10 +889,11 @@ func writeQuotedJSONString(bw *boundedBuf, s string) {
 	if bw.full() {
 		return
 	}
-	// Limit work on huge strings that already exceed remaining canonical buffer capacity.
+	// Limit work on huge strings that already exceed remaining canonical buffer capacity
+	// while keeping the cut strictly on a valid UTF-8 rune boundary before json.Marshal.
 	rem := bw.cap - len(bw.buf)
 	if len(s) > rem+4 {
-		s = s[:rem+4]
+		s = truncateUTF8String(s, rem+4)
 	}
 	encoded, err := json.Marshal(s)
 	if err != nil {

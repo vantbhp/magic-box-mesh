@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,7 +37,11 @@ type windowStats struct {
 	zombieCount  int
 	errorRatePct float64
 	avgTTFTMs    float64
+	p50TTFTMs    float64
+	p95TTFTMs    float64
 	avgTBTMs     float64
+	p50TBTMs     float64
+	p95TBTMs     float64
 }
 
 type sampleWindow struct {
@@ -94,7 +100,8 @@ func (w *sampleWindow) stats(now time.Time, window time.Duration) windowStats {
 		return st
 	}
 	var ttftSum, tbtSum float64
-	var ttftCount, tbtCount int
+	ttftVals := make([]float64, 0, st.count)
+	tbtVals := make([]float64, 0, st.count)
 	for i := range w.entries {
 		e := w.entries[i]
 		if e.isError {
@@ -105,21 +112,43 @@ func (w *sampleWindow) stats(now time.Time, window time.Duration) windowStats {
 		}
 		if e.ttftMs > 0 {
 			ttftSum += e.ttftMs
-			ttftCount++
+			ttftVals = append(ttftVals, e.ttftMs)
 		}
 		if e.tbtMs > 0 {
 			tbtSum += e.tbtMs
-			tbtCount++
+			tbtVals = append(tbtVals, e.tbtMs)
 		}
 	}
 	st.errorRatePct = (float64(st.errCount) / float64(st.count)) * 100.0
-	if ttftCount > 0 {
-		st.avgTTFTMs = ttftSum / float64(ttftCount)
+	if len(ttftVals) > 0 {
+		st.avgTTFTMs = ttftSum / float64(len(ttftVals))
+		slices.Sort(ttftVals)
+		st.p50TTFTMs = sortedQuantile(ttftVals, 0.50)
+		st.p95TTFTMs = sortedQuantile(ttftVals, 0.95)
 	}
-	if tbtCount > 0 {
-		st.avgTBTMs = tbtSum / float64(tbtCount)
+	if len(tbtVals) > 0 {
+		st.avgTBTMs = tbtSum / float64(len(tbtVals))
+		slices.Sort(tbtVals)
+		st.p50TBTMs = sortedQuantile(tbtVals, 0.50)
+		st.p95TBTMs = sortedQuantile(tbtVals, 0.95)
 	}
 	return st
+}
+
+// sortedQuantile computes the nearest-rank quantile q in (0, 1] on a non-empty ascending slice.
+func sortedQuantile(sorted []float64, q float64) float64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	idx := int(math.Ceil(q*float64(n))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= n {
+		idx = n - 1
+	}
+	return sorted[idx]
 }
 
 func (w *sampleWindow) reset() {
@@ -137,6 +166,7 @@ type experimentRuntime struct {
 	rolledBackAt        time.Time
 	autoRollbackEnabled bool
 	stickyRollback      bool
+	rollbackAction      string
 	minRequestsWindow   int
 	window              time.Duration
 	maxErrorRatePct     float64
@@ -148,6 +178,7 @@ type experimentRuntime struct {
 	canaryWin           sampleWindow
 	shadowDispatched    atomic.Int64
 	shadowDropped       atomic.Int64
+	shadowPanics        atomic.Int64
 }
 
 // Controller is the thread-safe default implementation of CanaryController.
@@ -309,12 +340,18 @@ func buildExperimentRuntime(globalEnabled bool, expCfg planner.CanaryExperimentC
 		sampleCap = minReq * 4
 	}
 
+	rollbackAction := strings.ToLower(strings.TrimSpace(ar.RollbackAction))
+	if rollbackAction == "" {
+		rollbackAction = "set_split_zero_and_quarantine"
+	}
+
 	return &experimentRuntime{
 		cfg:                 expCfg,
 		enabledInCfg:        expEnabled,
 		state:               state,
 		autoRollbackEnabled: autoEnabled,
 		stickyRollback:      sticky,
+		rollbackAction:      rollbackAction,
 		minRequestsWindow:   minReq,
 		window:              time.Duration(winSec) * time.Second,
 		maxErrorRatePct:     maxErrPct,
@@ -362,14 +399,14 @@ func stickyBucketPcts(experimentID, sessionKey string) (splitPct, shadowPct floa
 // Decide determines whether a request for modelID routes to baseline or canary,
 // and whether it should trigger an asynchronous shadow copy.
 func (c *Controller) Decide(modelID, sessionKey, headerOverride string) Decision {
+	c.mu.RLock()
 	if !c.cfg.Enabled {
+		c.mu.RUnlock()
 		return Decision{
 			ModelID: modelID,
 			Role:    RoleNone,
 		}
 	}
-
-	c.mu.RLock()
 	exp, ok := c.byModel[modelID]
 	if !ok || exp.state == StateInactive {
 		c.mu.RUnlock()
@@ -382,17 +419,18 @@ func (c *Controller) Decide(modelID, sessionKey, headerOverride string) Decision
 	state := exp.state
 	expCfg := exp.cfg
 	sticky := exp.stickyRollback
+	rollbackAction := exp.rollbackAction
 	rollbackReason := exp.rollbackReason
 	rolledBackAt := exp.rolledBackAt
 	window := exp.window
 	c.mu.RUnlock()
 
 	if state == StateRolledBack {
-		// Sticky rollback latch (default true): always route 100% to baseline,
-		// suppress shadow, and ignore all header overrides (including "force")
-		// until explicit Resume() is invoked via loopback Admin API.
+		// Sticky rollback latch (default true): always route 100% live traffic to baseline,
+		// ignore all header overrides (including "force"), and suppress shadow unless
+		// rollback_action == "set_split_zero_keep_shadow".
 		if sticky || rolledBackAt.IsZero() || c.now().Sub(rolledBackAt) < window {
-			return Decision{
+			dec := Decision{
 				ExperimentID:   expCfg.ExperimentID,
 				ModelID:        modelID,
 				Role:           RoleBaseline,
@@ -401,6 +439,22 @@ func (c *Controller) Decide(modelID, sessionKey, headerOverride string) Decision
 				RolledBack:     true,
 				RollbackReason: rollbackReason,
 			}
+			if rollbackAction == "set_split_zero_keep_shadow" {
+				shadowPct := clampPct(expCfg.ShadowSamplePct)
+				if shadowPct > 0 {
+					var sBucket float64
+					if expCfg.SessionStickiness && sessionKey != "" {
+						_, sBucket = stickyBucketPcts(expCfg.ExperimentID, sessionKey)
+					} else {
+						sBucket = c.nextPct()
+					}
+					if shadowPct >= 100.0 || sBucket < shadowPct {
+						dec.ShouldShadow = true
+						dec.ShadowPoolID = expCfg.CanaryPoolID
+					}
+				}
+			}
+			return dec
 		}
 
 		// Non-sticky rollback explicitly configured (StickyRollback=false) and window elapsed.
@@ -572,6 +626,7 @@ func (c *Controller) RecordOutcome(experimentID string, sample OutcomeSample) {
 	var rollbackReason string
 	var canaryPoolID string
 	var callback func(experimentID, canaryPoolID, reason string)
+	var logOnlyBreach bool
 
 	c.mu.Lock()
 	exp, ok := c.byID[experimentID]
@@ -603,28 +658,50 @@ func (c *Controller) RecordOutcome(experimentID string, sample OutcomeSample) {
 				cStats.errorRatePct, exp.maxErrorRatePct, cStats.errCount, cStats.count,
 			)
 		case cStats.count >= exp.minRequestsWindow && bStats.count >= exp.minRequestsWindow &&
-			exp.maxTTFTRatio > 0 && bStats.avgTTFTMs > 0 && cStats.avgTTFTMs > bStats.avgTTFTMs*exp.maxTTFTRatio:
+			exp.maxTTFTRatio > 0 && bStats.p95TTFTMs > 0 && cStats.p95TTFTMs > bStats.p95TTFTMs*exp.maxTTFTRatio:
 			rollbackReason = fmt.Sprintf(
-				"canary avg TTFT %.2fms exceeded %.2fx baseline %.2fms",
-				cStats.avgTTFTMs, exp.maxTTFTRatio, bStats.avgTTFTMs,
+				"canary p95 TTFT %.2fms exceeded %.2fx baseline %.2fms",
+				cStats.p95TTFTMs, exp.maxTTFTRatio, bStats.p95TTFTMs,
 			)
 		case cStats.count >= exp.minRequestsWindow && bStats.count >= exp.minRequestsWindow &&
-			exp.maxTBTRatio > 0 && bStats.avgTBTMs > 0 && cStats.avgTBTMs > bStats.avgTBTMs*exp.maxTBTRatio:
+			exp.maxTBTRatio > 0 && bStats.p95TBTMs > 0 && cStats.p95TBTMs > bStats.p95TBTMs*exp.maxTBTRatio:
 			rollbackReason = fmt.Sprintf(
-				"canary avg TBT %.2fms exceeded %.2fx baseline %.2fms",
-				cStats.avgTBTMs, exp.maxTBTRatio, bStats.avgTBTMs,
+				"canary p95 TBT %.2fms exceeded %.2fx baseline %.2fms",
+				cStats.p95TBTMs, exp.maxTBTRatio, bStats.p95TBTMs,
 			)
 		}
 
 		if rollbackReason != "" {
-			exp.state = StateRolledBack
-			exp.rollbackReason = rollbackReason
-			exp.rolledBackAt = now
-			canaryPoolID = exp.cfg.CanaryPoolID
-			callback = c.onRollback
+			switch exp.rollbackAction {
+			case "log_only":
+				logOnlyBreach = true
+				exp.rollbackReason = rollbackReason
+			case "disable_experiment":
+				exp.state = StateRolledBack
+				exp.stickyRollback = true
+				exp.rollbackReason = rollbackReason
+				exp.rolledBackAt = now
+				canaryPoolID = exp.cfg.CanaryPoolID
+				callback = c.onRollback
+			default:
+				// set_split_zero_and_quarantine, route_all_to_baseline, set_split_zero_keep_shadow
+				exp.state = StateRolledBack
+				exp.rollbackReason = rollbackReason
+				exp.rolledBackAt = now
+				canaryPoolID = exp.cfg.CanaryPoolID
+				callback = c.onRollback
+			}
 		}
 	}
 	c.mu.Unlock()
+
+	if logOnlyBreach {
+		slog.Warn("canary auto-rollback threshold breached (rollback_action=log_only)",
+			"experiment_id", experimentID,
+			"reason", rollbackReason,
+		)
+		return
+	}
 
 	if rollbackReason != "" && callback != nil {
 		callback(experimentID, canaryPoolID, rollbackReason)
@@ -734,6 +811,8 @@ func (c *Controller) buildStatusLocked(exp *experimentRuntime, now time.Time) Ex
 			effSplit = clampPct(exp.cfg.TrafficSplitPct)
 			effShadow = clampPct(exp.cfg.ShadowSamplePct)
 		}
+	} else if exp.state == StateRolledBack && exp.rollbackAction == "set_split_zero_keep_shadow" {
+		effShadow = clampPct(exp.cfg.ShadowSamplePct)
 	}
 
 	return ExperimentStatus{
@@ -745,6 +824,7 @@ func (c *Controller) buildStatusLocked(exp *experimentRuntime, now time.Time) Ex
 		State:                exp.state,
 		EffectiveSplitPct:    effSplit,
 		EffectiveShadowPct:   effShadow,
+		RollbackAction:       exp.rollbackAction,
 		RollbackReason:       exp.rollbackReason,
 		RolledBackAt:         exp.rolledBackAt,
 		BaselineSamples:      bStats.count,
@@ -753,11 +833,44 @@ func (c *Controller) buildStatusLocked(exp *experimentRuntime, now time.Time) Ex
 		CanaryErrorRatePct:   cStats.errorRatePct,
 		BaselineAvgTTFTMs:    bStats.avgTTFTMs,
 		CanaryAvgTTFTMs:      cStats.avgTTFTMs,
+		BaselineP95TTFTMs:    bStats.p95TTFTMs,
+		CanaryP95TTFTMs:      cStats.p95TTFTMs,
 		BaselineAvgTBTMs:     bStats.avgTBTMs,
 		CanaryAvgTBTMs:       cStats.avgTBTMs,
+		BaselineP95TBTMs:     bStats.p95TBTMs,
+		CanaryP95TBTMs:       cStats.p95TBTMs,
 		CanaryZombieTrips:    cStats.zombieCount,
 		ShadowDispatched:     exp.shadowDispatched.Load(),
 		ShadowDropped:        exp.shadowDropped.Load(),
+		ShadowPanics:         exp.shadowPanics.Load(),
+	}
+}
+
+// SyncConfig applies hot-reloaded canary settings while preserving latched rollback
+// state for existing experiments.
+func (c *Controller) SyncConfig(cfg planner.CanaryConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cfg.Enabled = cfg.Enabled
+	if cfg.HeaderOverride != "" {
+		c.cfg.HeaderOverride = cfg.HeaderOverride
+	}
+	for _, expCfg := range cfg.Experiments {
+		if existing, ok := c.byID[expCfg.ExperimentID]; ok {
+			existing.cfg.TrafficSplitPct = expCfg.TrafficSplitPct
+			existing.cfg.ShadowSamplePct = expCfg.ShadowSamplePct
+			if action := strings.ToLower(strings.TrimSpace(expCfg.AutoRollback.RollbackAction)); action != "" {
+				existing.rollbackAction = action
+			}
+			continue
+		}
+		rt := buildExperimentRuntime(cfg.Enabled, expCfg)
+		c.byID[expCfg.ExperimentID] = rt
+		if rt.enabledInCfg {
+			if _, exists := c.byModel[expCfg.ModelID]; !exists {
+				c.byModel[expCfg.ModelID] = rt
+			}
+		}
 	}
 }
 

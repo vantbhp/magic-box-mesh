@@ -52,7 +52,7 @@ func TestE2E_AntiThunderingHerd(t *testing.T) {
 	cfg.Routing.Normalization.MaxQueueRef = 4
 	cfg.Routing.Normalization.KVSoftCap = 0.80
 	cfg.Routing.Normalization.KVHardCap = 0.95
-	cfg.Routing.Normalization.EpsilonTieBand = 0.02
+	cfg.Routing.Normalization.EpsilonTieBand = planner.Float64Ptr(0.02)
 	// Generous TTFT timeout so all 18 barriered requests wait safely on TokenGate.
 	cfg.CircuitBreaker.TTFTTimeoutMs = 10000
 	cfg.CircuitBreaker.MaxTBTStallMs = 5000

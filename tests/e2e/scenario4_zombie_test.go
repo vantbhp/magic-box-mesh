@@ -234,8 +234,8 @@ func TestE2E_ZombieGPUTBTCircuitBreaker(t *testing.T) {
 			t.Fatalf("recovery probe 2 unexpected: err=%v status=%d sawDone=%v node=%q", err, probe2.StatusCode, probe2.SawDone, probe2.SelectedNode)
 		}
 		stClosed, _ := mesh.breakers.Status("slice-a")
-		if stClosed.State != breaker.StateClosed || stClosed.TripCount != 0 {
-			t.Fatalf("expected slice-a recovered to CLOSED with TripCount=0, got %+v", stClosed)
+		if stClosed.State != breaker.StateClosed || stClosed.ConsecutiveTrips != 0 || stClosed.TripCount < 1 {
+			t.Fatalf("expected slice-a recovered to CLOSED with ConsecutiveTrips=0 and monotonic TripCount>=1, got %+v", stClosed)
 		}
 	})
 

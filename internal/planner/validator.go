@@ -80,6 +80,14 @@ var (
 		"openai_embeddings":  true,
 		"anthropic_messages": true,
 	}
+	validRollbackActions = map[string]bool{
+		"":                              true,
+		"set_split_zero_and_quarantine": true,
+		"disable_experiment":            true,
+		"route_all_to_baseline":         true,
+		"set_split_zero_keep_shadow":    true,
+		"log_only":                      true,
+	}
 	validCollectiveStacksByVendor = map[Vendor]map[string]bool{
 		VendorNVIDIA:    {"nccl": true, "none_single_slice": true},
 		VendorAMD:       {"rccl": true, "none_single_slice": true},
@@ -1446,10 +1454,10 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 			fmt.Sprintf("invalid KV caps (soft=%v hard=%v): require 0 < kv_soft_cap < kv_hard_cap <= 1.0", n.KVSoftCap, n.KVHardCap),
 			"Set e.g. kv_soft_cap: 0.80 and kv_hard_cap: 0.95")
 	}
-	if isInvalidFloat(n.EpsilonTieBand) || n.EpsilonTieBand < 0 {
+	if n.EpsilonTieBand != nil && (isInvalidFloat(*n.EpsilonTieBand) || *n.EpsilonTieBand < 0) {
 		v.add(GuardCode07, SeverityError, "routing.normalization.epsilon_tie_band",
-			fmt.Sprintf("epsilon_tie_band must be >= 0, got %v", n.EpsilonTieBand),
-			"Set epsilon_tie_band >= 0 (recommended: 0.02)")
+			fmt.Sprintf("epsilon_tie_band must be >= 0, got %v", *n.EpsilonTieBand),
+			"Set epsilon_tie_band >= 0 (recommended: 0.02; explicit 0 disables tie-band)")
 	}
 	if n.CostUSDHrBounds != nil {
 		b := n.CostUSDHrBounds
@@ -1478,10 +1486,10 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 			fmt.Sprintf("max_request_body_bytes must be >= %d, got %d", MinMaxBodyBytes, r.MaxRequestBodyBytes),
 			fmt.Sprintf("Set max_request_body_bytes >= %d (default: %d = 16 MiB)", MinMaxBodyBytes, DefaultMaxBodyBytes))
 	}
-	if r.MaxPreFirstByteRetries < 0 {
+	if r.MaxPreFirstByteRetries != nil && *r.MaxPreFirstByteRetries < 0 {
 		v.add(GuardCode07, SeverityError, "routing.max_pre_first_byte_retries",
-			fmt.Sprintf("max_pre_first_byte_retries must be >= 0, got %d", r.MaxPreFirstByteRetries),
-			"Set max_pre_first_byte_retries >= 0")
+			fmt.Sprintf("max_pre_first_byte_retries must be >= 0, got %d", *r.MaxPreFirstByteRetries),
+			"Set max_pre_first_byte_retries >= 0 (explicit 0 disables retries)")
 	}
 	if r.UpstreamConnectTimeoutMs <= 0 || r.UpstreamResponseHeaderTimeoutMs <= 0 ||
 		r.DownstreamWriteTimeoutMs <= 0 || r.ShutdownDrainTimeoutMs <= 0 {
@@ -1546,6 +1554,10 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 			v.add(GuardCode07, SeverityError, "circuit_breaker.half_open_probe",
 				"invalid half_open_probe configuration",
 				"Set non-empty endpoint_path and positive max_tokens, probe_timeout_ms, and success_threshold")
+		} else if pathErr := ValidateProbePath(cb.HalfOpenProbe.EndpointPath); pathErr != nil {
+			v.add(GuardCode09, SeverityError, "circuit_breaker.half_open_probe.endpoint_path",
+				pathErr.Error(),
+				"Set a clean relative path starting with '/' (e.g. /v1/chat/completions)")
 		}
 	}
 
@@ -1697,6 +1709,11 @@ func (v *validatorCtx) checkGuard08CanaryAndPatchProvenance() {
 			v.add(GuardCode08, SeverityError, scope, "shadow_timeout_ms must be > 0", "Set a positive shadow_timeout_ms")
 		}
 		ar := exp.AutoRollback
+		if !validRollbackActions[strings.TrimSpace(ar.RollbackAction)] {
+			v.add(GuardCode08, SeverityError, scope+".auto_rollback.rollback_action",
+				fmt.Sprintf("unsupported rollback_action %q", ar.RollbackAction),
+				"Use one of: set_split_zero_and_quarantine, disable_experiment, route_all_to_baseline, set_split_zero_keep_shadow, log_only")
+		}
 		if ar.Enabled == nil || *ar.Enabled {
 			if ar.MinRequestsWindow < 1 || ar.WindowSec <= 0 ||
 				isInvalidFloat(ar.MaxErrorRatePct) || ar.MaxErrorRatePct <= 0 || ar.MaxErrorRatePct > 100 ||
@@ -1775,6 +1792,20 @@ func (v *validatorCtx) checkGuard09URLAndSecretHygiene() {
 				v.add(GuardCode09, SeverityError, scope+".endpoint",
 					"endpoint URL contains a secret-like token pattern",
 					"Never embed raw tokens or keys in mesh.yaml")
+			}
+			if sl.HealthPath != "" {
+				if pathErr := ValidateProbePath(sl.HealthPath); pathErr != nil {
+					v.add(GuardCode09, SeverityError, scope+".health_path",
+						pathErr.Error(),
+						"Set a clean relative health_path starting with '/' (no .., ?, #, @, whitespace, or control chars)")
+				}
+			}
+			if sl.MetricsPath != "" {
+				if pathErr := ValidateProbePath(sl.MetricsPath); pathErr != nil {
+					v.add(GuardCode09, SeverityError, scope+".metrics_path",
+						pathErr.Error(),
+						"Set a clean relative metrics_path starting with '/' (no .., ?, #, @, whitespace, or control chars)")
+				}
 			}
 		}
 	}
@@ -1862,6 +1893,41 @@ func (v *validatorCtx) checkGuard10ListenAndTailscaleCIDRs() {
 					"Keep listen_admin on loopback (127.0.0.1:9090)")
 			}
 		}
+
+		// Fail-closed admin authentication requirement whenever admin is non-loopback
+		// or allow_private_admin / allow_public_admin opt-ins are enabled.
+		if adminClass.Class != AddrClassLoopback || netCfg.AllowPrivateAdmin || netCfg.AllowPublicAdmin {
+			hasAdminAuth := netCfg.Auth != nil &&
+				(strings.TrimSpace(netCfg.Auth.AdminAPIKeyEnv) != "" || strings.TrimSpace(netCfg.Auth.AdminBearerEnv) != "")
+			if !hasAdminAuth {
+				v.add(GuardCode10, SeverityError, "network.auth",
+					fmt.Sprintf("non-loopback or elevated admin bind (%q, allow_private_admin=%t, allow_public_admin=%t) requires admin_api_key_env or admin_bearer_env",
+						netCfg.ListenAdmin, netCfg.AllowPrivateAdmin, netCfg.AllowPublicAdmin),
+					"Configure network.auth.admin_api_key_env (or admin_bearer_env) when exposing admin plane beyond loopback")
+			}
+		}
+	}
+
+	// Unconditionally block cloud metadata & link-local IPs (169.254.0.0/16, fe80::/10,
+	// fd00:ec2::254, 100.100.100.200) and enforce AllowedCIDRs across ALL network modes.
+	for _, p := range v.cfg.Pools {
+		for _, sl := range p.Slices {
+			blocked, blockedIP, metaErr := IsEndpointMetadataOrLinkLocal(sl.Endpoint)
+			if metaErr == nil && blocked {
+				v.add(GuardCode10, SeverityError, "slice:"+sl.SliceID+".endpoint",
+					fmt.Sprintf("slice endpoint %q targets blocked cloud metadata or link-local IP %s", sl.Endpoint, blockedIP),
+					"Point slice endpoints strictly to private accelerator hosts; cloud IMDS and link-local ranges are forbidden")
+				continue
+			}
+			if len(netCfg.AllowedCIDRs) > 0 {
+				ok, err := IsEndpointInCIDRs(sl.Endpoint, netCfg.AllowedCIDRs)
+				if err != nil || !ok {
+					v.add(GuardCode10, SeverityError, "slice:"+sl.SliceID+".endpoint",
+						fmt.Sprintf("slice endpoint %q is outside network.allowed_cidrs %v", sl.Endpoint, netCfg.AllowedCIDRs),
+						"Bind slice endpoints to literal IPs within network.allowed_cidrs")
+				}
+			}
+		}
 	}
 
 	if netCfg.Mode == NetworkTailscale {
@@ -1883,16 +1949,6 @@ func (v *validatorCtx) checkGuard10ListenAndTailscaleCIDRs() {
 					v.add(GuardCode10, SeverityError, "node:"+n.NodeID+".tailscale_ip",
 						fmt.Sprintf("node tailscale_ip %q must be inside tailnet_cidr %q", n.TailscaleIP, tailnetCIDR),
 						fmt.Sprintf("Assign a Tailscale IP within %s", tailnetCIDR))
-				}
-			}
-		}
-		for _, p := range v.cfg.Pools {
-			for _, sl := range p.Slices {
-				ok, err := IsEndpointInCIDRs(sl.Endpoint, netCfg.AllowedCIDRs)
-				if err != nil || !ok {
-					v.add(GuardCode10, SeverityError, "slice:"+sl.SliceID+".endpoint",
-						fmt.Sprintf("slice endpoint %q is outside network.allowed_cidrs %v", sl.Endpoint, netCfg.AllowedCIDRs),
-						"Bind slice endpoints to private Tailnet/allowed CIDR literal IPs")
 				}
 			}
 		}

@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Static Multi-Arch Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-binaries:
+    name: Cross-Compile Static linux/amd64 & linux/arm64 Binaries and Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+      VERSION: ${{ github.ref_name }}
+      GIT_SHA: ${{ github.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go 1.27.5
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.5"
+          cache: true
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Build static CGO_ENABLED=0 binaries (linux/amd64 & linux/arm64)
+        run: |
+          mkdir -p build
+          BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          LDFLAGS="-s -w -X github.com/vantbhp/magic-box-mesh/internal/version.Version=${VERSION} -X github.com/vantbhp/magic-box-mesh/internal/version.Commit=${GIT_SHA} -X github.com/vantbhp/magic-box-mesh/internal/version.BuildDate=${BUILD_DATE}"
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -buildvcs=false -ldflags="${LDFLAGS}" \
+            -o build/magic-box-mesh-linux-amd64 ./cmd/magic-box-mesh
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+            go build -trimpath -buildvcs=false -ldflags="${LDFLAGS}" \
+            -o build/magic-box-mesh-linux-arm64 ./cmd/magic-box-mesh
+
+          (cd build && sha256sum magic-box-mesh-linux-amd64 magic-box-mesh-linux-arm64 > SHA256SUMS)
+          (cd build && sha256sum -c SHA256SUMS)
+
+      - name: Publish or update GitHub Release with static binaries and SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release upload "${VERSION}" \
+              build/magic-box-mesh-linux-amd64 \
+              build/magic-box-mesh-linux-arm64 \
+              build/SHA256SUMS \
+              --clobber
+          else
+            gh release create "${VERSION}" \
+              build/magic-box-mesh-linux-amd64 \
+              build/magic-box-mesh-linux-arm64 \
+              build/SHA256SUMS \
+              --title "magic-box-mesh ${VERSION}" \
+              --generate-notes
+          fi

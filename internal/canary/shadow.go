@@ -3,12 +3,14 @@
 package canary
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -54,7 +56,8 @@ func (c *Controller) DispatchShadow(req ShadowRequest) bool {
 		}
 		return false
 	}
-	if exp != nil && exp.state != StateActive {
+	if exp != nil && exp.state != StateActive &&
+		!(exp.state == StateRolledBack && exp.rollbackAction == "set_split_zero_keep_shadow") {
 		c.mu.Unlock()
 		exp.shadowDropped.Add(1)
 		return false
@@ -100,7 +103,7 @@ func (c *Controller) DispatchShadow(req ShadowRequest) bool {
 	// Synchronously clone immutable body and sanitized headers outside c.mu before
 	// returning to the caller so neither can race with caller mutations.
 	bodyClone := bytes.Clone(req.Body)
-	headersClone := sanitizeShadowHeaders(req.Headers, req.TargetSlice.APIKeyEnv, req.CorrelationID, len(bodyClone) > 0)
+	headersClone := sanitizeShadowHeaders(req.Headers, req.TargetSlice.APIKeyEnv, req.CorrelationID, req.Path, len(bodyClone) > 0)
 	upstreamModel := req.UpstreamModel
 
 	method := strings.TrimSpace(req.Method)
@@ -111,7 +114,16 @@ func (c *Controller) DispatchShadow(req ShadowRequest) bool {
 
 	go func() {
 		defer func() {
-			_ = recover()
+			if rec := recover(); rec != nil {
+				if exp != nil {
+					exp.shadowPanics.Add(1)
+				}
+				slog.Error("canary shadow worker panicked",
+					"experiment_id", experimentID,
+					"target_url", targetURL,
+					"panic", fmt.Sprint(rec),
+				)
+			}
 			<-c.sem
 			c.wg.Done()
 		}()
@@ -157,11 +169,13 @@ func (c *Controller) executeShadow(
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		if experimentID != "" && c.baseCtx.Err() == nil {
+			isZombie := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 			c.RecordOutcome(experimentID, OutcomeSample{
-				Role:       RoleCanary,
-				IsShadow:   true,
-				IsError:    true,
-				ObservedAt: c.now(),
+				Role:         RoleCanary,
+				IsShadow:     true,
+				IsError:      true,
+				IsZombieTrip: isZombie,
+				ObservedAt:   c.now(),
 			})
 		}
 		return
@@ -170,19 +184,41 @@ func (c *Controller) executeShadow(
 		_ = resp.Body.Close()
 	}()
 
-	var firstChunk [4096]byte
-	n, readErr := resp.Body.Read(firstChunk[:])
-	ttftMs := float64(c.now().Sub(start).Microseconds()) / 1000.0
-	if ttftMs < 0 {
-		ttftMs = 0
-	}
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	isSSE := strings.Contains(contentType, "text/event-stream")
 
-	// Drain up to 64 KiB total without logging response bodies.
-	remaining := defaultShadowDrainBytes - int64(n)
-	if remaining > 0 && readErr == nil {
-		_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, remaining))
-		if drainErr != nil && !errors.Is(drainErr, io.EOF) {
-			readErr = drainErr
+	var (
+		ttftMs       float64
+		avgTBTMs     float64
+		isError      bool
+		isZombieTrip bool
+	)
+
+	if isSSE && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		ttftMs, avgTBTMs, isError, isZombieTrip = c.consumeShadowSSE(ctx, resp.Body, start)
+	} else {
+		var firstChunk [4096]byte
+		n, readErr := resp.Body.Read(firstChunk[:])
+		ttftMs = float64(c.now().Sub(start).Microseconds()) / 1000.0
+		if ttftMs < 0 {
+			ttftMs = 0
+		}
+
+		// Drain up to 64 KiB total without logging response bodies.
+		remaining := defaultShadowDrainBytes - int64(n)
+		if remaining > 0 && readErr == nil {
+			_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, remaining))
+			if drainErr != nil && !errors.Is(drainErr, io.EOF) {
+				readErr = drainErr
+			}
+		}
+
+		isError = resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			isError = true
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(readErr, context.DeadlineExceeded) {
+				isZombieTrip = true
+			}
 		}
 	}
 
@@ -190,23 +226,209 @@ func (c *Controller) executeShadow(
 		return
 	}
 
-	isError := resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		isError = true
-	}
-
 	if experimentID != "" {
 		sample := OutcomeSample{
-			Role:       RoleCanary,
-			IsShadow:   true,
-			IsError:    isError,
-			ObservedAt: c.now(),
+			Role:         RoleCanary,
+			IsShadow:     true,
+			IsError:      isError,
+			IsZombieTrip: isZombieTrip,
+			ObservedAt:   c.now(),
 		}
-		if !isError && ttftMs > 0 {
-			sample.TTFTMs = ttftMs
+		if !isError {
+			if ttftMs > 0 {
+				sample.TTFTMs = ttftMs
+			}
+			if avgTBTMs > 0 {
+				sample.TBTMs = avgTBTMs
+			}
 		}
 		c.RecordOutcome(experimentID, sample)
 	}
+}
+
+type shadowSSEKind uint8
+
+const (
+	shadowSSEIgnore shadowSSEKind = iota
+	shadowSSESemantic
+	shadowSSETerminal
+)
+
+type shadowSSEPayload struct {
+	Type  string `json:"type"`
+	Delta *struct {
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		PartialJSON string `json:"partial_json"`
+	} `json:"delta"`
+	Choices []struct {
+		Index        int     `json:"index"`
+		Text         string  `json:"text"`
+		FinishReason *string `json:"finish_reason"`
+		Delta        *struct {
+			Content          string            `json:"content"`
+			ReasoningContent string            `json:"reasoning_content"`
+			Reasoning        string            `json:"reasoning"`
+			Thinking         string            `json:"thinking"`
+			ToolCalls        []json.RawMessage `json:"tool_calls"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
+func classifyShadowSSELine(line []byte) shadowSSEKind {
+	trimmed := bytes.TrimRight(line, "\r\n")
+	if len(bytes.TrimSpace(trimmed)) == 0 || trimmed[0] == ':' {
+		return shadowSSEIgnore
+	}
+	if bytes.HasPrefix(trimmed, []byte("event:")) {
+		if bytes.Equal(bytes.TrimSpace(trimmed[len("event:"):]), []byte("message_stop")) {
+			return shadowSSETerminal
+		}
+		return shadowSSEIgnore
+	}
+	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+		return shadowSSEIgnore
+	}
+	payload := bytes.TrimSpace(trimmed[len("data:"):])
+	if len(payload) == 0 {
+		return shadowSSEIgnore
+	}
+	if bytes.Equal(payload, []byte("[DONE]")) {
+		return shadowSSETerminal
+	}
+	if payload[0] != '{' {
+		return shadowSSEIgnore
+	}
+	var parsed shadowSSEPayload
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return shadowSSEIgnore
+	}
+	if parsed.Type != "" {
+		if parsed.Type == "message_stop" {
+			return shadowSSETerminal
+		}
+		if parsed.Type == "content_block_delta" && parsed.Delta != nil {
+			if parsed.Delta.Text != "" || parsed.Delta.Thinking != "" || parsed.Delta.PartialJSON != "" {
+				return shadowSSESemantic
+			}
+		}
+		if len(parsed.Choices) == 0 {
+			return shadowSSEIgnore
+		}
+	}
+	if len(parsed.Choices) == 0 {
+		return shadowSSEIgnore
+	}
+	hasSemantic := false
+	allTerminal := true
+	sawHigherIndex := false
+	for i := range parsed.Choices {
+		ch := &parsed.Choices[i]
+		if ch.Index > 0 {
+			sawHigherIndex = true
+		}
+		if ch.FinishReason == nil || *ch.FinishReason == "" {
+			allTerminal = false
+		}
+		if ch.Text != "" {
+			hasSemantic = true
+		}
+		if ch.Delta != nil {
+			d := ch.Delta
+			if d.Content != "" || d.ReasoningContent != "" || d.Reasoning != "" || d.Thinking != "" || len(d.ToolCalls) > 0 {
+				hasSemantic = true
+			}
+		}
+	}
+	if allTerminal && (len(parsed.Choices) > 1 || !sawHigherIndex) {
+		return shadowSSETerminal
+	}
+	if hasSemantic {
+		return shadowSSESemantic
+	}
+	return shadowSSEIgnore
+}
+
+// consumeShadowSSE parses SSE frames without bufio.Scanner, measuring real semantic TTFT,
+// average TBT, and detecting keepalive-only or mid-stream zombie timeouts.
+func (c *Controller) consumeShadowSSE(ctx context.Context, body io.Reader, start time.Time) (ttftMs, avgTBTMs float64, isError, isZombie bool) {
+	lr := io.LimitReader(body, defaultShadowDrainBytes)
+	br := bufio.NewReaderSize(lr, 8192)
+
+	var (
+		seenToken   bool
+		seenDone    bool
+		lastTokenAt time.Time
+		tbtSumMs    float64
+		tbtCount    int
+	)
+
+	handleLine := func(line []byte) {
+		kind := classifyShadowSSELine(line)
+		switch kind {
+		case shadowSSESemantic:
+			now := c.now()
+			if !seenToken {
+				seenToken = true
+				ttftMs = float64(now.Sub(start).Microseconds()) / 1000.0
+				if ttftMs < 0 {
+					ttftMs = 0
+				}
+			} else if !lastTokenAt.IsZero() {
+				delta := float64(now.Sub(lastTokenAt).Microseconds()) / 1000.0
+				if delta > 0 {
+					tbtSumMs += delta
+					tbtCount++
+				}
+			}
+			lastTokenAt = now
+		case shadowSSETerminal:
+			seenDone = true
+			if !seenToken {
+				now := c.now()
+				ttftMs = float64(now.Sub(start).Microseconds()) / 1000.0
+				if ttftMs < 0 {
+					ttftMs = 0
+				}
+			}
+		}
+	}
+
+	var lineBuf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(lineBuf)+len(frag) <= 32*1024 {
+				lineBuf = append(lineBuf, frag...)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if len(lineBuf) > 0 {
+			handleLine(lineBuf)
+			lineBuf = lineBuf[:0]
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			isError = true
+			if !seenDone && (errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)) {
+				isZombie = true
+			}
+			break
+		}
+	}
+
+	if tbtCount > 0 {
+		avgTBTMs = tbtSumMs / float64(tbtCount)
+	}
+	if !seenToken && !seenDone && !isError && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		isError = true
+		isZombie = true
+	}
+	return ttftMs, avgTBTMs, isError, isZombie
 }
 
 func hasShadowLoopHeader(h http.Header) bool {
@@ -216,7 +438,7 @@ func hasShadowLoopHeader(h http.Header) bool {
 	return strings.TrimSpace(h.Get(ShadowHeaderName)) != ""
 }
 
-func sanitizeShadowHeaders(src http.Header, apiKeyEnv, correlationID string, hasBody bool) http.Header {
+func sanitizeShadowHeaders(src http.Header, apiKeyEnv, correlationID, reqPath string, hasBody bool) http.Header {
 	dst := make(http.Header, 8)
 
 	// Collect any custom hop-by-hop headers named in Connection headers (RFC 9110).
@@ -250,10 +472,20 @@ func sanitizeShadowHeaders(src http.Header, apiKeyEnv, correlationID string, has
 	// Always mark shadow requests to prevent recursion amplification.
 	dst.Set(ShadowHeaderName, "1")
 
-	// Inject ONLY the target slice's own bearer credential when configured and non-empty.
+	isAnthropic := strings.HasPrefix(strings.TrimSpace(reqPath), "/v1/messages") ||
+		strings.TrimSpace(src.Get("Anthropic-Version")) != ""
+	if isAnthropic && dst.Get("Anthropic-Version") == "" {
+		dst.Set("Anthropic-Version", "2023-06-01")
+	}
+
+	// Inject ONLY the target slice's own credential when configured and non-empty.
 	if envName := strings.TrimSpace(apiKeyEnv); envName != "" {
 		if token := strings.TrimSpace(os.Getenv(envName)); token != "" {
-			dst.Set("Authorization", "Bearer "+token)
+			if isAnthropic {
+				dst.Set("x-api-key", token)
+			} else {
+				dst.Set("Authorization", "Bearer "+token)
+			}
 		}
 	}
 

@@ -246,7 +246,7 @@ type NormalizationConfig struct {
 	KVSoftCap              float64              `yaml:"kv_soft_cap" json:"kv_soft_cap"`
 	KVHardCap              float64              `yaml:"kv_hard_cap" json:"kv_hard_cap"`
 	FailFastOnAllSaturated bool                 `yaml:"fail_fast_on_all_saturated,omitempty" json:"fail_fast_on_all_saturated,omitempty"`
-	EpsilonTieBand         float64              `yaml:"epsilon_tie_band" json:"epsilon_tie_band"`
+	EpsilonTieBand         *float64             `yaml:"epsilon_tie_band,omitempty" json:"epsilon_tie_band,omitempty"`
 	CostTierScores         map[CostTier]float64 `yaml:"cost_tier_scores,omitempty" json:"cost_tier_scores,omitempty"`
 	CostUSDHrBounds        *CostBoundsConfig    `yaml:"cost_usd_hr_bounds,omitempty" json:"cost_usd_hr_bounds,omitempty"`
 }
@@ -262,7 +262,7 @@ type RoutingConfig struct {
 	VendorPinHeader                 string                   `yaml:"vendor_pin_header,omitempty" json:"vendor_pin_header,omitempty"`
 	AllowCrossVendorL7Fallback      *bool                    `yaml:"allow_cross_vendor_l7_fallback,omitempty" json:"allow_cross_vendor_l7_fallback,omitempty"`
 	MaxRequestBodyBytes             int64                    `yaml:"max_request_body_bytes,omitempty" json:"max_request_body_bytes,omitempty"`
-	MaxPreFirstByteRetries          int                      `yaml:"max_pre_first_byte_retries,omitempty" json:"max_pre_first_byte_retries,omitempty"`
+	MaxPreFirstByteRetries          *int                     `yaml:"max_pre_first_byte_retries,omitempty" json:"max_pre_first_byte_retries,omitempty"`
 	UpstreamConnectTimeoutMs        int                      `yaml:"upstream_connect_timeout_ms" json:"upstream_connect_timeout_ms"`
 	UpstreamResponseHeaderTimeoutMs int                      `yaml:"upstream_response_header_timeout_ms" json:"upstream_response_header_timeout_ms"`
 	DownstreamWriteTimeoutMs        int                      `yaml:"downstream_write_timeout_ms,omitempty" json:"downstream_write_timeout_ms,omitempty"`
@@ -567,6 +567,34 @@ type PlanReport struct {
 // BoolPtr returns a pointer to the supplied boolean value.
 func BoolPtr(v bool) *bool {
 	return &v
+}
+
+// IntPtr returns a pointer to the supplied int value.
+func IntPtr(v int) *int {
+	return &v
+}
+
+// Float64Ptr returns a pointer to the supplied float64 value.
+func Float64Ptr(v float64) *float64 {
+	return &v
+}
+
+// EffectiveEpsilonTieBand returns the configured tie-band epsilon (preserving explicit 0.0)
+// or the canonical default 0.02 when unset.
+func (n NormalizationConfig) EffectiveEpsilonTieBand() float64 {
+	if n.EpsilonTieBand == nil {
+		return 0.02
+	}
+	return *n.EpsilonTieBand
+}
+
+// EffectiveMaxPreFirstByteRetries returns the configured retry count (preserving explicit 0)
+// or the canonical default 2 when unset.
+func (r RoutingConfig) EffectiveMaxPreFirstByteRetries() int {
+	if r.MaxPreFirstByteRetries == nil {
+		return 2
+	}
+	return *r.MaxPreFirstByteRetries
 }
 
 // IsPrivateBindRequired reports whether private/loopback binding is enforced for cfg.

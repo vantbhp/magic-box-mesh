@@ -3,6 +3,7 @@
 package router
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/vantbhp/magic-box-mesh/internal/breaker"
 	"github.com/vantbhp/magic-box-mesh/internal/canary"
+	"github.com/vantbhp/magic-box-mesh/internal/planner"
 	"github.com/vantbhp/magic-box-mesh/internal/telemetry"
 )
 
@@ -29,6 +31,7 @@ type adminStateResponse struct {
 	ClusterID         string                                    `json:"cluster_id"`
 	OperationalState  OperationalState                          `json:"operational_state"`
 	Draining          bool                                      `json:"draining"`
+	ReloadCount       int64                                     `json:"reload_count"`
 	Stats             ProxyStats                                `json:"stats"`
 	PrefixCacheBlocks int                                       `json:"prefix_cache_blocks"`
 	Slices            map[string]telemetry.SliceMetricsSnapshot `json:"slices"`
@@ -40,14 +43,18 @@ type adminStateResponse struct {
 func (rt *meshRouter) buildAdminMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
-	// Read-only health, readiness, Prometheus metrics, and state endpoints.
+	// Liveness and readiness probes remain accessible for container/process healthchecks.
 	mux.HandleFunc("GET /healthz", rt.handleHealthz)
 	mux.HandleFunc("GET /readyz", rt.handleReadyz)
-	mux.HandleFunc("GET /metrics", rt.handleAdminMetrics)
-	mux.HandleFunc("GET /admin/v1/state", rt.handleAdminState)
+
+	// Observability endpoints guarded by requireAdminAuth whenever admin auth is configured
+	// (or fail-closed if admin plane is exposed beyond loopback without auth).
+	mux.HandleFunc("GET /metrics", rt.requireAdminAuth(rt.handleAdminMetrics))
+	mux.HandleFunc("GET /admin/v1/state", rt.requireAdminAuth(rt.handleAdminState))
 
 	// Mutating admin endpoints: strictly guarded by constant-time AdminAPIKeyEnv auth (FOUNDER LOCK #2b).
 	mux.HandleFunc("POST /admin/v1/drain", rt.requireAdminAuth(rt.handleAdminDrain))
+	mux.HandleFunc("POST /admin/v1/reload", rt.requireAdminAuth(rt.handleAdminReload))
 	mux.HandleFunc("POST /admin/v1/breaker/{id}/open", rt.requireAdminAuth(rt.handleAdminBreakerOpen))
 	mux.HandleFunc("POST /admin/v1/breaker/{id}/drain", rt.requireAdminAuth(rt.handleAdminBreakerDrain))
 	mux.HandleFunc("POST /admin/v1/breaker/{id}/reset", rt.requireAdminAuth(rt.handleAdminBreakerReset))
@@ -57,22 +64,54 @@ func (rt *meshRouter) buildAdminMux() *http.ServeMux {
 	return mux
 }
 
-func (rt *meshRouter) adminAuthEnvName() string {
-	if rt.cfg == nil || rt.cfg.Network.Auth == nil {
+func adminAuthEnvName(cfg *planner.MeshConfig) string {
+	if cfg == nil || cfg.Network.Auth == nil {
 		return ""
 	}
-	if rt.cfg.Network.Auth.AdminAPIKeyEnv != "" {
-		return rt.cfg.Network.Auth.AdminAPIKeyEnv
+	if cfg.Network.Auth.AdminAPIKeyEnv != "" {
+		return cfg.Network.Auth.AdminAPIKeyEnv
 	}
-	return rt.cfg.Network.Auth.AdminBearerEnv
+	return cfg.Network.Auth.AdminBearerEnv
 }
 
-// requireAdminAuth enforces constant-time SHA-256 + crypto/subtle token verification
-// on all mutating POST /admin/v1/* endpoints whenever AdminAPIKeyEnv/AdminBearerEnv is set.
+func isNonLoopbackAdmin(cfg *planner.MeshConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.Network.AllowPrivateAdmin || cfg.Network.AllowPublicAdmin {
+		return true
+	}
+	raw := strings.TrimSpace(cfg.Network.ListenAdmin)
+	if raw == "" {
+		return false
+	}
+	cls, err := planner.ClassifyListenAddr(raw)
+	if err != nil {
+		// Unparseable listen_admin fails closed.
+		return true
+	}
+	return cls.Class != planner.AddrClassLoopback
+}
+
+// requireAdminAuth enforces constant-time SHA-256 + crypto/subtle token verification.
+// When admin auth env is configured, all guarded routes require valid credentials.
+// When listen_admin is non-loopback (or allow_private_admin / allow_public_admin is true)
+// without any admin auth env configured, this fails closed (HTTP 401) instead of fail-open.
 func (rt *meshRouter) requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		envName := rt.adminAuthEnvName()
+		snap := rt.snap.Load()
+		var cfg *planner.MeshConfig
+		if snap != nil {
+			cfg = snap.cfg
+		}
+
+		envName := adminAuthEnvName(cfg)
 		if envName == "" {
+			if isNonLoopbackAdmin(cfg) {
+				writeJSONError(w, http.StatusUnauthorized, "authentication_error",
+					"admin_auth_required", "non-loopback admin plane requires configured admin_api_key_env or admin_bearer_env")
+				return
+			}
 			next(w, r)
 			return
 		}
@@ -96,12 +135,12 @@ func (rt *meshRouter) requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (rt *meshRouter) authorizeDataPlane(w http.ResponseWriter, r *http.Request) bool {
-	if rt.cfg == nil || rt.cfg.Network.Auth == nil || rt.cfg.Network.Auth.DataPlaneBearerEnv == "" {
+func (rt *meshRouter) authorizeDataPlaneWithSnap(w http.ResponseWriter, r *http.Request, snap *routingSnapshot) bool {
+	if snap == nil || snap.cfg == nil || snap.cfg.Network.Auth == nil || snap.cfg.Network.Auth.DataPlaneBearerEnv == "" {
 		return true
 	}
 
-	expected, ok := rt.envLookup(rt.cfg.Network.Auth.DataPlaneBearerEnv)
+	expected, ok := rt.envLookup(snap.cfg.Network.Auth.DataPlaneBearerEnv)
 	if !ok || len(expected) == 0 {
 		writeJSONError(w, http.StatusUnauthorized, "authentication_error",
 			"data_plane_auth_unconfigured", "configured data-plane bearer token is unset or empty")
@@ -109,9 +148,12 @@ func (rt *meshRouter) authorizeDataPlane(w http.ResponseWriter, r *http.Request)
 	}
 
 	provided := extractBearerToken(r.Header.Get("Authorization"))
+	if provided == "" && strings.HasPrefix(r.URL.Path, "/v1/messages") {
+		provided = strings.TrimSpace(r.Header.Get("x-api-key"))
+	}
 	if !constantTimeTokenEqual(provided, expected) {
 		writeJSONError(w, http.StatusUnauthorized, "authentication_error",
-			"invalid_bearer_token", "missing or invalid bearer token")
+			"invalid_bearer_token", "missing or invalid API key / bearer token")
 		return false
 	}
 	return true
@@ -148,22 +190,24 @@ func constantTimeTokenEqual(provided, expected string) bool {
 }
 
 func (rt *meshRouter) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	state := rt.OperationalState()
+	snap := rt.snap.Load()
+	state := rt.operationalStateWithSnap(snap)
 	w.Header().Set(HeaderMeshState, strings.ToLower(string(state)))
 	writeJSONResponse(w, http.StatusOK, map[string]any{
 		"status":            "ok",
-		"mesh_name":         rt.cfg.Metadata.Name,
+		"mesh_name":         snap.cfg.Metadata.Name,
 		"operational_state": state,
 	})
 }
 
 func (rt *meshRouter) handleReadyz(w http.ResponseWriter, _ *http.Request) {
-	state := rt.OperationalState()
+	snap := rt.snap.Load()
+	state := rt.operationalStateWithSnap(snap)
 	w.Header().Set(HeaderMeshState, strings.ToLower(string(state)))
 	if state == OpStateSteady || state == OpStateDegraded {
 		writeJSONResponse(w, http.StatusOK, map[string]any{
 			"ready":             true,
-			"mesh_name":         rt.cfg.Metadata.Name,
+			"mesh_name":         snap.cfg.Metadata.Name,
 			"operational_state": state,
 		})
 		return
@@ -172,12 +216,13 @@ func (rt *meshRouter) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Retry-After", "2")
 	writeJSONResponse(w, http.StatusServiceUnavailable, map[string]any{
 		"ready":             false,
-		"mesh_name":         rt.cfg.Metadata.Name,
+		"mesh_name":         snap.cfg.Metadata.Name,
 		"operational_state": state,
 	})
 }
 
 func (rt *meshRouter) handleAdminState(w http.ResponseWriter, _ *http.Request) {
+	snap := rt.snap.Load()
 	slicesSnap := map[string]telemetry.SliceMetricsSnapshot{}
 	if rt.metrics != nil {
 		slicesSnap = rt.metrics.SnapshotAll()
@@ -196,10 +241,11 @@ func (rt *meshRouter) handleAdminState(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	resp := adminStateResponse{
-		MeshName:          rt.cfg.Metadata.Name,
-		ClusterID:         rt.cfg.Metadata.ClusterID,
-		OperationalState:  rt.OperationalState(),
+		MeshName:          snap.cfg.Metadata.Name,
+		ClusterID:         snap.cfg.Metadata.ClusterID,
+		OperationalState:  rt.operationalStateWithSnap(snap),
 		Draining:          rt.IsDraining(),
+		ReloadCount:       rt.reloadCount.Load(),
 		Stats:             rt.Stats(),
 		PrefixCacheBlocks: prefixBlocks,
 		Slices:            slicesSnap,
@@ -210,9 +256,64 @@ func (rt *meshRouter) handleAdminState(w http.ResponseWriter, _ *http.Request) {
 	writeJSONResponse(w, http.StatusOK, resp)
 }
 
+func (rt *meshRouter) handleAdminReload(w http.ResponseWriter, r *http.Request) {
+	var body []byte
+	if r.Body != nil {
+		limited := http.MaxBytesReader(w, r.Body, planner.MaxConfigFileBytes)
+		var readErr error
+		body, readErr = io.ReadAll(limited)
+		if readErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error",
+					"config_too_large", "reload config payload exceeds maximum allowed size")
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+				"invalid_reload_body", fmt.Sprintf("failed to read reload payload: %v", readErr))
+			return
+		}
+	}
+
+	var (
+		newCfg *planner.MeshConfig
+		err    error
+	)
+	if len(bytes.TrimSpace(body)) > 0 {
+		newCfg, err = planner.ParseConfig(body)
+	} else if rt.configPath != "" {
+		newCfg, err = planner.LoadConfig(rt.configPath)
+	} else {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+			"reload_source_missing", "provide mesh.yaml in request body or start serve with --mesh <path>")
+		return
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+			"invalid_reload_config", err.Error())
+		return
+	}
+
+	if err := rt.Reload(newCfg); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+			"reload_validation_failed", err.Error())
+		return
+	}
+
+	curSnap := rt.snap.Load()
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"status":       "reloaded",
+		"reload_count": rt.reloadCount.Load(),
+		"mesh_name":    curSnap.cfg.Metadata.Name,
+		"cluster_id":   curSnap.cfg.Metadata.ClusterID,
+		"slices":       len(curSnap.allSliceIDs),
+	})
+}
+
 func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request) {
+	snap := rt.snap.Load()
 	stats := rt.Stats()
-	opState := rt.OperationalState()
+	opState := rt.operationalStateWithSnap(snap)
 	prefixBlocks := 0
 	if rt.prefix != nil {
 		prefixBlocks = rt.prefix.Size()
@@ -249,6 +350,10 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 	b.WriteString("# TYPE magic_box_mesh_rejected_413_total counter\n")
 	fmt.Fprintf(&b, "magic_box_mesh_rejected_413_total %d\n", stats.Rejected413)
 
+	b.WriteString("# HELP magic_box_mesh_config_reloads_total Total successful zero-downtime configuration reloads.\n")
+	b.WriteString("# TYPE magic_box_mesh_config_reloads_total counter\n")
+	fmt.Fprintf(&b, "magic_box_mesh_config_reloads_total %d\n", rt.reloadCount.Load())
+
 	b.WriteString("# HELP magic_box_mesh_prefix_cache_blocks Cached KV prefix block entries.\n")
 	b.WriteString("# TYPE magic_box_mesh_prefix_cache_blocks gauge\n")
 	fmt.Fprintf(&b, "magic_box_mesh_prefix_cache_blocks %d\n", prefixBlocks)
@@ -282,11 +387,11 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 			b.WriteString("# HELP magic_box_mesh_slice_kv_usage Observed KV cache utilization ratio per slice.\n")
 			b.WriteString("# TYPE magic_box_mesh_slice_kv_usage gauge\n")
 			for _, id := range ids {
-				snap := snaps[id]
-				if snap.HasKVUsage && isFinite(snap.KVUsage) {
+				slSnap := snaps[id]
+				if slSnap.HasKVUsage && isFinite(slSnap.KVUsage) {
 					esc := escapePromLabel(id)
 					fmt.Fprintf(&b, "magic_box_mesh_slice_kv_usage{slice_id=\"%s\"} %s\n",
-						esc, strconv.FormatFloat(snap.KVUsage, 'f', 6, 64))
+						esc, strconv.FormatFloat(slSnap.KVUsage, 'f', 6, 64))
 				}
 			}
 		}
@@ -300,13 +405,29 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 		}
 		slices.Sort(ids)
 		if len(ids) > 0 {
-			b.WriteString("# HELP magic_box_mesh_slice_breaker_trips_total Total circuit breaker trips per slice.\n")
+			b.WriteString("# HELP magic_box_mesh_slice_breaker_trips_total Monotonic cumulative circuit breaker trips per slice.\n")
 			b.WriteString("# TYPE magic_box_mesh_slice_breaker_trips_total counter\n")
 			for _, id := range ids {
 				st := bSnaps[id]
 				esc := escapePromLabel(id)
-				fmt.Fprintf(&b, "magic_box_mesh_slice_breaker_trips_total{slice_id=\"%s\",state=\"%s\"} %d\n",
-					esc, escapePromLabel(string(st.State)), st.TripCount)
+				fmt.Fprintf(&b, "magic_box_mesh_slice_breaker_trips_total{slice_id=\"%s\"} %d\n",
+					esc, st.TripCount)
+			}
+
+			b.WriteString("# HELP magic_box_mesh_slice_breaker_state Current circuit breaker state indicator per slice.\n")
+			b.WriteString("# TYPE magic_box_mesh_slice_breaker_state gauge\n")
+			breakerStates := []breaker.State{breaker.StateClosed, breaker.StateOpen, breaker.StateHalfOpen, breaker.StateDraining}
+			for _, id := range ids {
+				st := bSnaps[id]
+				esc := escapePromLabel(id)
+				for _, bs := range breakerStates {
+					val := 0
+					if st.State == bs {
+						val = 1
+					}
+					fmt.Fprintf(&b, "magic_box_mesh_slice_breaker_state{slice_id=\"%s\",state=\"%s\"} %d\n",
+						esc, escapePromLabel(string(bs)), val)
+				}
 			}
 		}
 	}
@@ -324,8 +445,8 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 			for _, id := range ids {
 				st := cSnaps[id]
 				esc := escapePromLabel(id)
-				fmt.Fprintf(&b, "magic_box_mesh_canary_shadow_dispatched_total{experiment_id=\"%s\",state=\"%s\"} %d\n",
-					esc, escapePromLabel(string(st.State)), st.ShadowDispatched)
+				fmt.Fprintf(&b, "magic_box_mesh_canary_shadow_dispatched_total{experiment_id=\"%s\"} %d\n",
+					esc, st.ShadowDispatched)
 			}
 
 			b.WriteString("# HELP magic_box_mesh_canary_shadow_dropped_total Shadow requests dropped.\n")
@@ -333,8 +454,33 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 			for _, id := range ids {
 				st := cSnaps[id]
 				esc := escapePromLabel(id)
-				fmt.Fprintf(&b, "magic_box_mesh_canary_shadow_dropped_total{experiment_id=\"%s\",state=\"%s\"} %d\n",
-					esc, escapePromLabel(string(st.State)), st.ShadowDropped)
+				fmt.Fprintf(&b, "magic_box_mesh_canary_shadow_dropped_total{experiment_id=\"%s\"} %d\n",
+					esc, st.ShadowDropped)
+			}
+
+			b.WriteString("# HELP magic_box_mesh_canary_shadow_panics_total Recovered panics inside async shadow workers.\n")
+			b.WriteString("# TYPE magic_box_mesh_canary_shadow_panics_total counter\n")
+			for _, id := range ids {
+				st := cSnaps[id]
+				esc := escapePromLabel(id)
+				fmt.Fprintf(&b, "magic_box_mesh_canary_shadow_panics_total{experiment_id=\"%s\"} %d\n",
+					esc, st.ShadowPanics)
+			}
+
+			b.WriteString("# HELP magic_box_mesh_canary_state Current canary experiment state indicator.\n")
+			b.WriteString("# TYPE magic_box_mesh_canary_state gauge\n")
+			canaryStates := []canary.ExperimentState{canary.StateInactive, canary.StateActive, canary.StateRolledBack}
+			for _, id := range ids {
+				st := cSnaps[id]
+				esc := escapePromLabel(id)
+				for _, cs := range canaryStates {
+					val := 0
+					if st.State == cs {
+						val = 1
+					}
+					fmt.Fprintf(&b, "magic_box_mesh_canary_state{experiment_id=\"%s\",state=\"%s\"} %d\n",
+						esc, escapePromLabel(string(cs)), val)
+				}
 			}
 		}
 	}

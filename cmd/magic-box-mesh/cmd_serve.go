@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,6 +30,9 @@ import (
 
 const (
 	serveReadHeaderTimeout    = 10 * time.Second
+	serveAdminReadTimeout     = 10 * time.Second
+	serveAdminWriteTimeout    = 30 * time.Second
+	serveAdminMaxHeaderBytes  = 1 << 20
 	serveDataIdleTimeout      = 120 * time.Second
 	serveAdminIdleTimeout     = 60 * time.Second
 	serveAdminShutdownTimeout = 5 * time.Second
@@ -109,7 +113,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, hook
 		return exitError
 	}
 
-	if serveErr := serveConfig(ctx, cfg, opts, stderr); serveErr != nil {
+	if serveErr := serveConfig(ctx, cfg, meshPath, opts, stderr); serveErr != nil {
 		_, _ = fmt.Fprintf(stderr, "error [MESH-SERVE]: %v\n", serveErr)
 		return exitError
 	}
@@ -124,7 +128,7 @@ func newServeLogger(format string, stderr io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(stderr, handlerOpts))
 }
 
-func serveConfig(ctx context.Context, cfg *planner.MeshConfig, opts serveOptions, stderr io.Writer) error {
+func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, opts serveOptions, stderr io.Writer) error {
 	logger := newServeLogger(opts.logFormat, stderr)
 
 	effectiveDataListen := strings.TrimSpace(cfg.Network.ListenDataPlane)
@@ -189,14 +193,18 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, opts serveOptions
 	sliceIDs := collectSliceIDs(cfg.Pools)
 
 	var breakerOpts []breaker.Option
+	if topo := breaker.SliceTopologyFromPools(cfg.Pools); len(topo) > 0 {
+		breakerOpts = append(breakerOpts, breaker.WithSliceTopology(topo))
+	}
 	if cfg.CircuitBreaker.HalfOpenProbe.Enabled == nil || *cfg.CircuitBreaker.HalfOpenProbe.Enabled {
-		targets := breaker.ProbeTargetsFromPools(cfg.Pools)
+		targets := breaker.ProbeTargetsFromConfig(cfg)
 		if len(targets) > 0 {
 			breakerOpts = append(breakerOpts, breaker.WithProbeTargets(targets))
 		}
 	}
 	breakers := breaker.NewManager(cfg.CircuitBreaker, sliceIDs, breakerOpts...)
 
+	var markReadyCallback atomic.Pointer[func()]
 	scraper := telemetry.NewScraper(
 		cfg.Telemetry,
 		cfg.Pools,
@@ -206,16 +214,22 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, opts serveOptions
 				KVUsage:    snap.KVUsage,
 				ObservedAt: snap.ObservedAt,
 			})
+			if snap.ScrapeOK {
+				if fnPtr := markReadyCallback.Load(); fnPtr != nil && *fnPtr != nil {
+					(*fnPtr)()
+				}
+			}
 		}),
 	)
 
 	canaries := canary.NewController(cfg.Canary)
 
 	rtr, rtrErr := router.NewRouter(router.Dependencies{
-		Config:   cfg,
-		Metrics:  scraper,
-		Breakers: breakers,
-		Canaries: canaries,
+		Config:     cfg,
+		ConfigPath: meshPath,
+		Metrics:    scraper,
+		Breakers:   breakers,
+		Canaries:   canaries,
 	})
 	if rtrErr != nil {
 		_ = canaries.Close()
@@ -223,6 +237,8 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, opts serveOptions
 		_ = scraper.Close()
 		return fmt.Errorf("initialize router: %w", rtrErr)
 	}
+	readyFn := rtr.MarkReady
+	markReadyCallback.Store(&readyFn)
 
 	// Bind physically separate Data Plane and Admin Plane TCP listeners before launching goroutines.
 	var lc net.ListenConfig
@@ -248,6 +264,10 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, opts serveOptions
 	sigCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
+	sighupCh := make(chan os.Signal, 1)
+	signal.Notify(sighupCh, syscall.SIGHUP)
+	defer signal.Stop(sighupCh)
+
 	// Derive a non-canceled subsystem context so TRAP-10 teardown runs in strict deterministic
 	// order after dataSrv.Shutdown finishes draining active SSE streams.
 	subCtx, subCancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -258,15 +278,35 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, opts serveOptions
 	rtr.Start(subCtx)
 
 	// Perform initial warmup telemetry scrape before marking router ready.
-	warmupTimeout := time.Duration(cfg.Telemetry.ScrapeTimeoutMs) * time.Millisecond
-	if warmupTimeout < serveMinWarmupTimeout {
-		warmupTimeout = serveMinWarmupTimeout
-	}
-	warmupCtx, warmupCancel := context.WithTimeout(sigCtx, warmupTimeout)
-	scraper.ScrapeOnce(warmupCtx)
-	warmupCancel()
+	// When active Prometheus targets exist, stay LOADING (503 on /readyz) until >= 1 slice
+	// responds cleanly (either during warmup or once background scraping succeeds).
+	telemetryEnabled := cfg.Telemetry.Enabled == nil || *cfg.Telemetry.Enabled
+	activeScrapeTargets := countActiveScrapeSlices(cfg.Pools)
+	if !telemetryEnabled || activeScrapeTargets == 0 {
+		rtr.MarkReady()
+	} else {
+		warmupTimeout := time.Duration(cfg.Telemetry.ScrapeTimeoutMs) * time.Millisecond
+		if warmupTimeout < serveMinWarmupTimeout {
+			warmupTimeout = serveMinWarmupTimeout
+		}
+		warmupCtx, warmupCancel := context.WithTimeout(sigCtx, warmupTimeout)
+		scraper.ScrapeOnce(warmupCtx)
+		warmupCancel()
 
-	rtr.MarkReady()
+		healthyScrapes := 0
+		for _, snap := range scraper.SnapshotAll() {
+			if snap.ScrapeOK {
+				healthyScrapes++
+			}
+		}
+		if healthyScrapes > 0 {
+			rtr.MarkReady()
+		} else {
+			logger.Warn("initial telemetry warmup observed 0 healthy slices; remaining LOADING (/readyz=503) until a slice scrapes cleanly",
+				"active_targets", activeScrapeTargets,
+			)
+		}
+	}
 
 	// Two physically separate http.Server instances (TRAP-08).
 	// WriteTimeout is intentionally unset on dataSrv so long SSE streams are never severed.
@@ -278,7 +318,10 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, opts serveOptions
 	adminSrv := &http.Server{
 		Handler:           rtr.AdminHandler(),
 		ReadHeaderTimeout: serveReadHeaderTimeout,
+		ReadTimeout:       serveAdminReadTimeout,
+		WriteTimeout:      serveAdminWriteTimeout,
 		IdleTimeout:       serveAdminIdleTimeout,
+		MaxHeaderBytes:    serveAdminMaxHeaderBytes,
 	}
 
 	errCh := make(chan error, 2)
@@ -314,12 +357,37 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, opts serveOptions
 	}
 
 	var runErr error
-	select {
-	case <-sigCtx.Done():
-		logger.Info("shutdown signal received; starting TRAP-10 graceful drain", "mesh", cfg.Metadata.Name)
-	case runErr = <-errCh:
-		logger.Error("HTTP server error triggered shutdown", "error", runErr)
+	for {
+		select {
+		case <-sighupCh:
+			if strings.TrimSpace(meshPath) == "" {
+				logger.Warn("SIGHUP received but no mesh config path is set; skipping reload")
+				continue
+			}
+			newCfg, loadErr := planner.LoadConfig(meshPath)
+			if loadErr != nil {
+				logger.Error("SIGHUP reload failed to load config; keeping active snapshot", "path", meshPath, "error", loadErr)
+				continue
+			}
+			if reloadErr := rtr.Reload(newCfg); reloadErr != nil {
+				logger.Error("SIGHUP reload rejected invalid config; keeping active snapshot", "path", meshPath, "error", reloadErr)
+				continue
+			}
+			logger.Info("SIGHUP zero-downtime config reload succeeded",
+				"path", meshPath,
+				"mesh", newCfg.Metadata.Name,
+				"slices", len(collectSliceIDs(newCfg.Pools)),
+			)
+		case <-sigCtx.Done():
+			logger.Info("shutdown signal received; starting TRAP-10 graceful drain", "mesh", cfg.Metadata.Name)
+			goto shutdown
+		case runErr = <-errCh:
+			logger.Error("HTTP server error triggered shutdown", "error", runErr)
+			goto shutdown
+		}
 	}
+
+shutdown:
 
 	// TRAP-10 strict teardown order:
 	// 1. rtr.BeginDrain()
@@ -374,6 +442,18 @@ func collectSliceIDs(pools []planner.PoolConfig) []string {
 		}
 	}
 	return ids
+}
+
+func countActiveScrapeSlices(pools []planner.PoolConfig) int {
+	n := 0
+	for _, p := range pools {
+		for _, sl := range p.Slices {
+			if sl.TelemetryAdapter != "" && sl.TelemetryAdapter != planner.AdapterPassiveOnly {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 func classifyServeListenAddr(raw string) (planner.AddrClassification, error) {

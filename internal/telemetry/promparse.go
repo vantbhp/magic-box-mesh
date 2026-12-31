@@ -269,12 +269,13 @@ type streamAggregator struct {
 	override    *planner.GenericMetricOverride
 	kvScale     float64
 
-	sglangDPs   map[sglangDPKey]*sglangDPAgg
-	sglangMaxKV float64
-	sglangHasKV bool
-	vllmEngines map[vllmEngineKey]*vllmEngineAgg
-	nki         nkiAgg
-	generic     genericAgg
+	sglangDPs      map[sglangDPKey]*sglangDPAgg
+	sglangMaxKV    float64
+	sglangHasKV    bool
+	vllmEngines    map[vllmEngineKey]*vllmEngineAgg
+	nki            nkiAgg
+	generic        genericAgg
+	matchedQueueKV int
 }
 
 func newStreamAggregator(
@@ -544,21 +545,25 @@ func (a *streamAggregator) recordSample(slot metricSlot, labels parsedLabels, va
 	switch slot {
 	// SGLang: max across (tp_rank, pp_rank) within dp_rank; sum across dp_rank.
 	case slotSGLangRunning:
+		a.matchedQueueKV++
 		dp := a.getSGLangDP(labels)
 		if val > dp.running {
 			dp.running = val
 		}
 	case slotSGLangQueue:
+		a.matchedQueueKV++
 		dp := a.getSGLangDP(labels)
 		if val > dp.queue {
 			dp.queue = val
 		}
 	case slotSGLangPreallocQueue:
+		a.matchedQueueKV++
 		dp := a.getSGLangDP(labels)
 		if val > dp.prealloc {
 			dp.prealloc = val
 		}
 	case slotSGLangTokenUsage:
+		a.matchedQueueKV++
 		clamped := clamp01(val)
 		if !a.sglangHasKV || clamped > a.sglangMaxKV {
 			a.sglangMaxKV = clamped
@@ -600,21 +605,25 @@ func (a *streamAggregator) recordSample(slot metricSlot, labels parsedLabels, va
 
 	// vLLM / vLLM-Neuron: group by (model_name, engine).
 	case slotVLLMRunning:
+		a.matchedQueueKV++
 		eng := a.getVLLMEngine(labels)
 		if val > eng.running {
 			eng.running = val
 		}
 	case slotVLLMWaiting:
+		a.matchedQueueKV++
 		eng := a.getVLLMEngine(labels)
 		if val > eng.waiting {
 			eng.waiting = val
 		}
 	case slotVLLMSwapped:
+		a.matchedQueueKV++
 		eng := a.getVLLMEngine(labels)
 		if val > eng.swapped {
 			eng.swapped = val
 		}
 	case slotVLLMKVUsagePrimary:
+		a.matchedQueueKV++
 		// TRAP-11: vllm:kv_cache_usage_perc is already [0.0, 1.0] ratio (NEVER divide by 100).
 		eng := a.getVLLMEngine(labels)
 		clamped := clamp01(val)
@@ -623,6 +632,7 @@ func (a *streamAggregator) recordSample(slot metricSlot, labels parsedLabels, va
 			eng.hasKVPrimary = true
 		}
 	case slotVLLMKVUsageFallback:
+		a.matchedQueueKV++
 		// TRAP-11: vllm:gpu_cache_usage_perc (V0) is also [0.0, 1.0] ratio.
 		eng := a.getVLLMEngine(labels)
 		clamped := clamp01(val)
@@ -666,12 +676,15 @@ func (a *streamAggregator) recordSample(slot metricSlot, labels parsedLabels, va
 
 	// NKI Gateway primary metrics.
 	case slotNKIRunning:
+		a.matchedQueueKV++
 		a.nki.running += val
 		a.nki.hasRunning = true
 	case slotNKIWaiting:
+		a.matchedQueueKV++
 		a.nki.waiting += val
 		a.nki.hasWaiting = true
 	case slotNKIKVUsage:
+		a.matchedQueueKV++
 		clamped := clamp01(val / a.kvScale)
 		if !a.nki.hasKVUsage || clamped > a.nki.kvUsage {
 			a.nki.kvUsage = clamped
@@ -683,12 +696,16 @@ func (a *streamAggregator) recordSample(slot metricSlot, labels parsedLabels, va
 
 	// Generic adapter metrics.
 	case slotGenericRunning:
+		a.matchedQueueKV++
 		a.generic.running += val
 	case slotGenericWaiting:
+		a.matchedQueueKV++
 		a.generic.waiting += val
 	case slotGenericQueue:
+		a.matchedQueueKV++
 		a.generic.queue += val
 	case slotGenericKVUsage:
+		a.matchedQueueKV++
 		clamped := clamp01(val / a.kvScale)
 		if !a.generic.hasKVUsage || clamped > a.generic.kvUsage {
 			a.generic.kvUsage = clamped
@@ -701,6 +718,7 @@ func (a *streamAggregator) recordSample(slot metricSlot, labels parsedLabels, va
 }
 
 func (a *streamAggregator) finalize(snap *SliceMetricsSnapshot, meta *parseMeta) {
+	snap.MatchedSeries = a.matchedQueueKV
 	switch a.adapter {
 	case planner.AdapterSGLang:
 		a.finalizeSGLang(snap, meta)

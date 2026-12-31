@@ -287,10 +287,12 @@ func TestEmitter_ComposeUsesDistrolessHealthcheck(t *testing.T) {
 		}
 	}
 
-	// Parse Compose YAML structurally to verify security hardening and exec-form healthcheck.
+	// Parse Compose YAML structurally to verify security hardening, host networking (no impossible
+	// Tailscale bridge container binds), and distroless exec-form healthcheck.
 	var parsed struct {
 		Services map[string]struct {
 			Image       string   `yaml:"image"`
+			NetworkMode string   `yaml:"network_mode"`
 			User        string   `yaml:"user"`
 			ReadOnly    bool     `yaml:"read_only"`
 			CapDrop     []string `yaml:"cap_drop"`
@@ -310,6 +312,12 @@ func TestEmitter_ComposeUsesDistrolessHealthcheck(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing service 'magic-box-mesh' in Compose YAML")
 	}
+	if svc.NetworkMode != "host" {
+		t.Fatalf("expected network_mode: host to avoid impossible non-loopback container bind, got %q", svc.NetworkMode)
+	}
+	if len(svc.Ports) != 0 {
+		t.Fatalf("expected empty ports list with network_mode: host, got %v", svc.Ports)
+	}
 	if svc.User != "65532:65532" {
 		t.Fatalf("expected non-root user 65532:65532, got %q", svc.User)
 	}
@@ -321,11 +329,6 @@ func TestEmitter_ComposeUsesDistrolessHealthcheck(t *testing.T) {
 	}
 	if !reflect.DeepEqual(svc.SecurityOpt, []string{"no-new-privileges:true"}) {
 		t.Fatalf("expected security_opt: [no-new-privileges:true], got %v", svc.SecurityOpt)
-	}
-
-	wantPorts := []string{"100.64.0.10:8080:8080", "127.0.0.1:9090:9090"}
-	if !reflect.DeepEqual(svc.Ports, wantPorts) {
-		t.Fatalf("expected explicit private ports %v, got %v", wantPorts, svc.Ports)
 	}
 
 	wantHealth := []string{"CMD", "/usr/local/bin/magic-box-mesh", "healthcheck", "--url", "http://127.0.0.1:9090/healthz"}
@@ -493,7 +496,7 @@ func TestEmitter_SSHAndTailscaleNoInsecureOptions(t *testing.T) {
 		"nki-magic-box",
 		"CUDA_BOX_USE_PATCH=1",
 		"ROCM_BOX_USE_PATCH=0",
-		"NKI_BOX_USE_PATCH=1",
+		"NKI_KERNEL_POLICY=nki_first",
 	} {
 		if !strings.Contains(deployStr, want) {
 			t.Fatalf("deploy_ssh.sh missing expected directive %q", want)
