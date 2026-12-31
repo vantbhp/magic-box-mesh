@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+# Negative Test Fixture: Unsafe Wildcard Public Data-Plane Bind
+# Syntactically valid magic-box-mesh/v1 YAML (KnownFields(true) passes); intentionally sets
+# listen_data_plane: "0.0.0.0:8080" with require_private_bind: true to trigger MESH-GUARD-10 ERROR.
+apiVersion: magic-box-mesh/v1
+kind: MeshConfig
+
+metadata:
+  name: negative-public-bind
+  cluster_id: neg-public-bind-01
+  environment: gate1_mock
+  revision: v0.1.0-gate1
+
+network:
+  mode: loopback_mock
+  # Intentional MESH-GUARD-10 violation: wildcard bind with require_private_bind: true
+  listen_data_plane: "0.0.0.0:8080"
+  listen_admin: "127.0.0.1:9090"
+  require_private_bind: true
+  allow_public_bind: false
+
+routing:
+  algorithm: composite_kv_queue_cost
+  weights:
+    w_cache: 0.35
+    w_queue: 0.55
+    w_cost: 0.10
+  normalization:
+    prefix_block_bytes: 128
+    prefix_max_blocks: 256
+    prefix_min_blocks: 1
+    prefix_cache_capacity: 65536
+    prefix_cache_ttl_sec: 300
+    max_queue_ref: 16
+    kv_soft_cap: 0.80
+    kv_hard_cap: 0.95
+    epsilon_tie_band: 0.02
+    cost_tier_scores:
+      spot_burst: 0.15
+      economy: 0.35
+      workhorse: 0.65
+      flagship: 1.00
+  sticky_session_header: "X-MagicBox-Session-ID"
+  vendor_pin_header: "X-MagicBox-Vendor"
+  allow_cross_vendor_l7_fallback: false
+  max_request_body_bytes: 16777216
+  max_pre_first_byte_retries: 2
+  upstream_connect_timeout_ms: 2000
+  upstream_response_header_timeout_ms: 15000
+  downstream_write_timeout_ms: 15000
+  shutdown_drain_timeout_ms: 30000
+
+telemetry:
+  enabled: true
+  scrape_interval_ms: 500
+  scrape_timeout_ms: 300
+  stale_after_ms: 1500
+  concurrency_limit: 8
+  max_scrape_body_bytes: 4194304
+
+circuit_breaker:
+  enabled: true
+  ttft_timeout_ms: 15000
+  max_tbt_stall_ms: 5000
+  consecutive_stalls_to_trip: 3
+  consecutive_5xx_to_trip: 3
+  window_sec: 30
+  min_window_samples: 5
+  zombie_rate_threshold: 0.50
+  open_cooldown_ms: 15000
+  max_cooldown_ms: 120000
+  half_open_max_probes: 1
+  half_open_probe:
+    enabled: true
+    endpoint_path: "/v1/chat/completions"
+    prompt: "ping"
+    max_tokens: 4
+    probe_timeout_ms: 5000
+    success_threshold: 2
+  eject_scope: slice
+  no_healthy_backends_mode: fail_closed
+
+canary:
+  enabled: false
+  header_override: "X-MagicBox-Canary"
+  max_concurrent_shadow: 16
+  experiments: []
+
+fabric_domains:
+  - domain_id: fabric-neg-nvidia-01
+    vendor: nvidia
+    interconnect_kind: nvswitch_5
+    collective_stack: nccl
+    scope: intra_node
+    node_ids: [neg-b300-01]
+
+nodes:
+  - node_id: neg-b300-01
+    display_name: "Negative Fixture NVIDIA 8x B300 SXM"
+    provider: bare_metal
+    region: lab-local
+    vendor: nvidia
+    sku: B300_SXM
+    arch: sm_103a
+    device_count: 8
+    hbm_gib_per_device: 268.59
+    fabric_domain_id: fabric-neg-nvidia-01
+    hypervisor:
+      kind: cuda-magic-box
+    cost:
+      cost_tier: flagship
+      hourly_usd: null
+      pricing_source: unpriced
+
+pools:
+  - pool_id: pool-neg-b300
+    display_name: "Negative Fixture B300 Pool"
+    model_id: neg-model-750b
+    upstream_model_id: neg-model-750b
+    role: flagship_reasoning
+    sla_tier: realtime
+    vendor: nvidia
+    fabric_domain_id: fabric-neg-nvidia-01
+    weight_dtype: nvfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: flagship
+    priority: 10
+    slices:
+      - slice_id: neg-b300-slice-0
+        node_id: neg-b300-01
+        endpoint: "http://127.0.0.1:18080"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1074.36
+        max_context_tokens: 131072
+        use_patch: false
+        parallelism: { tp: 4, pp: 1, ep: 4, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [0, 1, 2, 3]
+          numa_node: 0
+
+models:
+  - model_id: neg-model-750b
+    display_name: "Negative Fixture Model"
+    capabilities: [chat, reasoning]
+    default_sla_tier: realtime
+    pool_ids: [pool-neg-b300]
+    api_protocols: [openai_chat, anthropic_messages]

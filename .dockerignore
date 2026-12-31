@@ -1,0 +1,15 @@
+.git
+.github
+build
+reports
+dist
+docs
+tests
+scripts
+__pycache__
+.venv
+.DS_Store
+.env
+.env.*
+*.key
+*.pem

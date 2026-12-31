@@ -1,0 +1,721 @@
+# SPDX-License-Identifier: Apache-2.0
+# Flagship Preset 1: Flamo 3-Vendor Bare-Metal Heterogeneous AI Mesh
+# Unites NVIDIA Brev (cuda-magic-box) + AMD Instinct (rocm-magic-box) + AWS Trainium2 (nki-magic-box)
+# over a private Tailscale WireGuard Tailnet (100.64.0.0/10) with Zero Kubernetes.
+apiVersion: magic-box-mesh/v1
+kind: MeshConfig
+
+metadata:
+  name: flamo-heterogeneous-3vendor
+  cluster_id: flamo-prod-mesh-01
+  environment: production
+  preset: flamo_heterogeneous_3vendor
+  owner: flamo-infra
+  revision: v0.1.0-gate1
+  labels:
+    topology: 3vendor-bare-metal
+    hypervisors: cuda-rocm-nki
+
+network:
+  mode: tailscale
+  listen_data_plane: "100.64.0.10:8080"
+  listen_admin: "127.0.0.1:9090"
+  require_private_bind: true
+  allow_public_bind: false
+  allowed_cidrs:
+    - "100.64.0.0/10"
+    - "127.0.0.0/8"
+  tailscale:
+    tailnet_cidr: "100.64.0.0/10"
+    magic_dns_suffix: "flamo.ts.net"
+    router_acl_tag: "tag:magic-box-mesh"
+    worker_acl_tag: "tag:magic-box-worker"
+    enforce_acl_tags: true
+    use_tailscale_ssh: true
+  ssh:
+    default_user: ubuntu
+    port: 22
+    identity_file_env: MAGIC_BOX_SSH_KEY
+    strict_host_key: accept-new
+  auth:
+    data_plane_bearer_env: MESH_API_KEY
+    admin_bearer_env: MESH_ADMIN_TOKEN
+    admin_api_key_env: "MAGIC_BOX_ADMIN_API_KEY"
+
+routing:
+  algorithm: composite_kv_queue_cost
+  weights:
+    w_cache: 0.35
+    w_queue: 0.55
+    w_cost: 0.10
+  sla_tier_weight_overrides:
+    realtime: { w_cache: 0.40, w_queue: 0.55, w_cost: 0.05 }
+    standard: { w_cache: 0.35, w_queue: 0.50, w_cost: 0.15 }
+    batch:    { w_cache: 0.15, w_queue: 0.40, w_cost: 0.45 }
+  normalization:
+    prefix_block_bytes: 128
+    prefix_max_blocks: 256
+    prefix_min_blocks: 1
+    prefix_cache_capacity: 65536
+    prefix_cache_ttl_sec: 300
+    max_queue_ref: 16
+    kv_soft_cap: 0.80
+    kv_hard_cap: 0.95
+    epsilon_tie_band: 0.02
+    cost_tier_scores:
+      spot_burst: 0.15
+      economy: 0.35
+      workhorse: 0.65
+      flagship: 1.00
+  sticky_session_header: "X-MagicBox-Session-ID"
+  vendor_pin_header: "X-MagicBox-Vendor"
+  allow_cross_vendor_l7_fallback: true
+  max_request_body_bytes: 16777216
+  max_pre_first_byte_retries: 2
+  upstream_connect_timeout_ms: 2000
+  upstream_response_header_timeout_ms: 15000
+  downstream_write_timeout_ms: 15000
+  shutdown_drain_timeout_ms: 30000
+
+telemetry:
+  enabled: true
+  scrape_interval_ms: 500
+  scrape_timeout_ms: 300
+  stale_after_ms: 1500
+  concurrency_limit: 32
+  max_scrape_body_bytes: 4194304
+
+circuit_breaker:
+  enabled: true
+  ttft_timeout_ms: 15000
+  max_tbt_stall_ms: 5000
+  consecutive_stalls_to_trip: 2
+  consecutive_5xx_to_trip: 3
+  window_sec: 30
+  min_window_samples: 5
+  zombie_rate_threshold: 0.50
+  open_cooldown_ms: 30000
+  max_cooldown_ms: 120000
+  half_open_max_probes: 1
+  half_open_probe:
+    enabled: true
+    endpoint_path: "/v1/chat/completions"
+    prompt: "ping"
+    max_tokens: 4
+    probe_timeout_ms: 5000
+    success_threshold: 2
+  eject_scope: slice
+  no_healthy_backends_mode: fail_closed
+
+canary:
+  enabled: false
+  header_override: "X-MagicBox-Canary"
+  max_concurrent_shadow: 16
+  experiments: []
+
+fabric_domains:
+  - domain_id: fabric-nvidia-b300-01
+    vendor: nvidia
+    interconnect_kind: nvswitch_5
+    collective_stack: nccl
+    scope: intra_node
+    node_ids: [brev-b300-01]
+
+  - domain_id: fabric-nvidia-h100nvl-01
+    vendor: nvidia
+    interconnect_kind: nvlink_bridge_pair
+    collective_stack: nccl
+    scope: intra_node
+    node_ids: [brev-h100nvl-01]
+
+  - domain_id: fabric-amd-mi355x-spx-01
+    vendor: amd
+    interconnect_kind: xgmi_k4
+    collective_stack: rccl
+    scope: intra_node
+    node_ids: [amd-mi355x-01]
+
+  - domain_id: fabric-amd-mi355x-cpx-01
+    vendor: amd
+    interconnect_kind: local_pcie
+    collective_stack: rccl
+    scope: intra_node
+    node_ids: [amd-mi355x-cpx-01]
+
+  - domain_id: fabric-aws-trn2-torus-01
+    vendor: aws_neuron
+    interconnect_kind: neuronlink_v3_torus_4x4
+    collective_stack: ncc_neuronlink
+    scope: intra_node
+    node_ids: [aws-trn2-01]
+
+  - domain_id: fabric-aws-trn2-torus-02
+    vendor: aws_neuron
+    interconnect_kind: neuronlink_v3_torus_4x4
+    collective_stack: ncc_neuronlink
+    scope: intra_node
+    node_ids: [aws-trn2-02]
+
+nodes:
+  - node_id: brev-b300-01
+    display_name: "NVIDIA Brev 8x B300 SXM (Dual-750B NVFP4)"
+    provider: nvidia_brev
+    region: brev-us-west
+    vendor: nvidia
+    sku: B300_SXM
+    arch: sm_103a
+    device_count: 8
+    hbm_gib_per_device: 268.59
+    fabric_domain_id: fabric-nvidia-b300-01
+    tailscale_ip: "100.64.10.1"
+    ssh_host: "brev-b300-01.flamo.ts.net"
+    hypervisor:
+      kind: cuda-magic-box
+      stack_config_ref: "cuda-magic-box/configs/stacks/dual_750b_8x_b300.yaml"
+      partition_summary: "exclusive_4+4_nvswitch5"
+    cost:
+      cost_tier: flagship
+      hourly_usd: null
+      pricing_source: unpriced
+
+  - node_id: brev-h100nvl-01
+    display_name: "NVIDIA Brev 4x H100 NVL (Hybrid Pair + MIG + MPS)"
+    provider: nvidia_brev
+    region: brev-us-west
+    vendor: nvidia
+    sku: H100_NVL
+    arch: sm_90a
+    device_count: 4
+    hbm_gib_per_device: 93.58
+    fabric_domain_id: fabric-nvidia-h100nvl-01
+    tailscale_ip: "100.64.10.2"
+    ssh_host: "brev-h100nvl-01.flamo.ts.net"
+    hypervisor:
+      kind: cuda-magic-box
+      stack_config_ref: "cuda-magic-box/configs/stacks/hybrid_4x_h100nvl_pair_mig_mps.yaml"
+      partition_summary: "hybrid_pair_mig_mps"
+    cost:
+      cost_tier: economy
+      hourly_usd: null
+      pricing_source: unpriced
+
+  - node_id: amd-mi355x-01
+    display_name: "AMD Instinct 8x MI355X (SPX+NPS1 Dual-750B MXFP4)"
+    provider: amd_dev_cloud
+    region: amd-us-central
+    vendor: amd
+    sku: MI355X
+    arch: gfx950
+    device_count: 8
+    hbm_gib_per_device: 288.0
+    fabric_domain_id: fabric-amd-mi355x-spx-01
+    tailscale_ip: "100.64.20.1"
+    ssh_host: "amd-mi355x-01.flamo.ts.net"
+    hypervisor:
+      kind: rocm-magic-box
+      stack_config_ref: "rocm-magic-box/configs/stacks/dual_750b_mi355x.yaml"
+      partition_summary: "SPX+NPS1_4+4_xgmi_k4"
+    cost:
+      cost_tier: workhorse
+      hourly_usd: null
+      pricing_source: unpriced
+
+  - node_id: amd-mi355x-cpx-01
+    display_name: "AMD Instinct 1x MI355X (CPX+NPS4 8-XCD Multi-Tenant)"
+    provider: amd_dev_cloud
+    region: amd-us-central
+    vendor: amd
+    sku: MI355X
+    arch: gfx950
+    device_count: 1
+    hbm_gib_per_device: 288.0
+    fabric_domain_id: fabric-amd-mi355x-cpx-01
+    tailscale_ip: "100.64.20.2"
+    ssh_host: "amd-mi355x-cpx-01.flamo.ts.net"
+    hypervisor:
+      kind: rocm-magic-box
+      stack_config_ref: "rocm-magic-box/presets/single_mi355x_cpx_multitenant.yaml"
+      partition_summary: "CPX+NPS4_8x36GiB"
+    cost:
+      cost_tier: economy
+      hourly_usd: null
+      pricing_source: unpriced
+
+  - node_id: aws-trn2-01
+    display_name: "AWS EC2 trn2.48xlarge (8+8 Dual-Flagship Torus)"
+    provider: aws_ec2
+    region: us-east-2
+    vendor: aws_neuron
+    sku: trn2.48xlarge
+    arch: trn2_ncv3
+    device_count: 16
+    hbm_gib_per_device: 96.0
+    fabric_domain_id: fabric-aws-trn2-torus-01
+    tailscale_ip: "100.64.30.1"
+    ssh_host: "aws-trn2-01.flamo.ts.net"
+    hypervisor:
+      kind: nki-magic-box
+      stack_config_ref: "nki-magic-box/configs/stacks/multi_8_8_deepseek_glm54.yaml"
+      partition_summary: "torus_2d_4x4_lnc2_8+8"
+    cost:
+      cost_tier: spot_burst
+      hourly_usd: null
+      pricing_source: unpriced
+
+  - node_id: aws-trn2-02
+    display_name: "AWS EC2 trn2.48xlarge (Canonical 10+4+2 Torus)"
+    provider: aws_ec2
+    region: us-east-2
+    vendor: aws_neuron
+    sku: trn2.48xlarge
+    arch: trn2_ncv3
+    device_count: 16
+    hbm_gib_per_device: 96.0
+    fabric_domain_id: fabric-aws-trn2-torus-02
+    tailscale_ip: "100.64.30.2"
+    ssh_host: "aws-trn2-02.flamo.ts.net"
+    hypervisor:
+      kind: nki-magic-box
+      stack_config_ref: "nki-magic-box/configs/stacks/canonical_10_4_2.yaml"
+      partition_summary: "torus_2d_4x4_lnc2_10+4+2"
+    cost:
+      cost_tier: spot_burst
+      hourly_usd: null
+      pricing_source: unpriced
+
+pools:
+  # --- Frontier Reasoning Pool Group A: DeepSeek-V4.1 750B across NVIDIA + AMD + Trainium2 ---
+  - pool_id: pool-deepseek-nvidia-b300
+    display_name: "DeepSeek-750B NVFP4 (Brev B300 Island 0)"
+    model_id: flamo-deepseek-v4-750b
+    upstream_model_id: flamo-deepseek-engram-750b
+    hf_repo: flamo-ai/deepseek-engram-750b-nvfp4
+    role: flagship_reasoning
+    sla_tier: realtime
+    vendor: nvidia
+    fabric_domain_id: fabric-nvidia-b300-01
+    weight_dtype: nvfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: surgical
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: flagship
+    priority: 10
+    slices:
+      - slice_id: brev-b300-01-deepseek
+        node_id: brev-b300-01
+        hypervisor_ref_id: deepseek_v4_engram_750b
+        endpoint: "http://100.64.10.1:8000"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1074.36
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 4, pp: 1, ep: 4, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [0, 1, 2, 3]
+          numa_node: 0
+
+  - pool_id: pool-deepseek-amd-mi355x
+    display_name: "DeepSeek-V4.1 MXFP4 (AMD MI355X Island A)"
+    model_id: flamo-deepseek-v4-750b
+    upstream_model_id: deepseek-v4.1-flash-1214
+    hf_repo: deepseek-ai/DeepSeek-V4.1-Flash-1214
+    role: flagship_reasoning
+    sla_tier: realtime
+    vendor: amd
+    fabric_domain_id: fabric-amd-mi355x-spx-01
+    weight_dtype: mxfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: surgical
+    patch_env_var: ROCM_BOX_USE_PATCH
+    cost_tier: workhorse
+    priority: 20
+    slices:
+      - slice_id: amd-mi355x-01-island-a
+        node_id: amd-mi355x-01
+        hypervisor_ref_id: island_a
+        endpoint: "http://100.64.20.1:30000"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1152.0
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 4, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: amd_spx
+          gpu_indices: [0, 1, 2, 3]
+          numa_node: 0
+          compute_mode: SPX
+          memory_mode: NPS1
+
+  - pool_id: pool-deepseek-aws-trn2
+    display_name: "DeepSeek-V4.1 FP8 (AWS Trainium2 8-Chip TP32)"
+    model_id: flamo-deepseek-v4-750b
+    upstream_model_id: deepseek-v4.1-flash-1214
+    hf_repo: deepseek-ai/DeepSeek-V4.1-Flash-1214
+    role: flagship_reasoning
+    sla_tier: standard
+    vendor: aws_neuron
+    fabric_domain_id: fabric-aws-trn2-torus-01
+    weight_dtype: fp8_e4m3
+    require_native_quant: true
+    engine: nxdi_custom
+    patch_mode: surgical
+    patch_env_var: NKI_KERNEL_POLICY
+    cost_tier: spot_burst
+    priority: 30
+    slices:
+      - slice_id: aws-trn2-01-pool-deepseek
+        node_id: aws-trn2-01
+        hypervisor_ref_id: pool_deepseek
+        endpoint: "http://100.64.30.1:8000"
+        health_path: "/readyz"
+        metrics_path: "/metrics"
+        telemetry_adapter: nki_gateway_prometheus
+        hbm_budget_gib: 768.0
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 32, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: aws_trn2_lnc
+          chips: 8
+          lnc_config: 2
+          visible_lnc_cores: "0-31"
+          interstage_transport: none
+
+  # --- Frontier Reasoning Pool Group B: GLM-5.4 750B Looped Transformer across NVIDIA + AMD + Trainium2 ---
+  - pool_id: pool-glm54-nvidia-b300
+    display_name: "GLM-Loop 744B NVFP4 (Brev B300 Island 1)"
+    model_id: flamo-glm-5.4-750b
+    upstream_model_id: flamo-glm54-loop-744b
+    hf_repo: flamo-ai/glm54-loop-744b-nvfp4
+    role: flagship_reasoning
+    sla_tier: realtime
+    vendor: nvidia
+    fabric_domain_id: fabric-nvidia-b300-01
+    weight_dtype: nvfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: surgical
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: flagship
+    priority: 10
+    slices:
+      - slice_id: brev-b300-01-glm54
+        node_id: brev-b300-01
+        hypervisor_ref_id: glm54_loop_744b
+        endpoint: "http://100.64.10.1:8001"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1074.36
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 4, pp: 1, ep: 4, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [4, 5, 6, 7]
+          numa_node: 1
+
+  - pool_id: pool-glm54-amd-mi355x
+    display_name: "GLM-5.4 MXFP4 (AMD MI355X Island B)"
+    model_id: flamo-glm-5.4-750b
+    upstream_model_id: glm-5.4-mxfp4
+    hf_repo: OneNexus/GLM-5.4-MXFP4
+    role: flagship_reasoning
+    sla_tier: realtime
+    vendor: amd
+    fabric_domain_id: fabric-amd-mi355x-spx-01
+    weight_dtype: mxfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: surgical
+    patch_env_var: ROCM_BOX_USE_PATCH
+    cost_tier: workhorse
+    priority: 20
+    slices:
+      - slice_id: amd-mi355x-01-island-b
+        node_id: amd-mi355x-01
+        hypervisor_ref_id: island_b
+        endpoint: "http://100.64.20.1:30001"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1152.0
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 4, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: amd_spx
+          gpu_indices: [4, 5, 6, 7]
+          numa_node: 1
+          compute_mode: SPX
+          memory_mode: NPS1
+
+  - pool_id: pool-glm54-aws-trn2
+    display_name: "GLM-5.4 MXFP4 SW-Dequant (AWS Trainium2 8-Chip TP32)"
+    model_id: flamo-glm-5.4-750b
+    upstream_model_id: glm-5.4-mxfp4
+    hf_repo: zai-org/GLM-5.4
+    role: flagship_reasoning
+    sla_tier: batch
+    vendor: aws_neuron
+    fabric_domain_id: fabric-aws-trn2-torus-01
+    weight_dtype: mxfp4
+    require_native_quant: false
+    engine: nxdi_custom
+    patch_mode: surgical
+    patch_env_var: NKI_KERNEL_POLICY
+    cost_tier: spot_burst
+    priority: 30
+    slices:
+      - slice_id: aws-trn2-01-pool-glm54
+        node_id: aws-trn2-01
+        hypervisor_ref_id: pool_glm54
+        endpoint: "http://100.64.30.1:8001"
+        health_path: "/readyz"
+        metrics_path: "/metrics"
+        telemetry_adapter: nki_gateway_prometheus
+        hbm_budget_gib: 768.0
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 32, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: aws_trn2_lnc
+          chips: 8
+          lnc_config: 2
+          visible_lnc_cores: "32-63"
+          interstage_transport: none
+
+  # --- Trainium2 Canonical 10+4+2 Dedicated Frontier + Workhorse ---
+  - pool_id: pool-ergo-aws-trn2
+    display_name: "Ergo-1.1T MXFP4 (AWS Trainium2 10-Chip Snake PP5xTP8)"
+    model_id: ergo-1.1t-mxfp4
+    upstream_model_id: ergo-1.1t-mxfp4
+    hf_repo: Amazon-FMR/Ergo
+    role: flagship_reasoning
+    sla_tier: standard
+    vendor: aws_neuron
+    fabric_domain_id: fabric-aws-trn2-torus-02
+    weight_dtype: mxfp4
+    require_native_quant: false
+    engine: nxdi_custom
+    patch_mode: surgical
+    patch_env_var: NKI_KERNEL_POLICY
+    cost_tier: spot_burst
+    priority: 10
+    slices:
+      - slice_id: aws-trn2-02-pool-a
+        node_id: aws-trn2-02
+        hypervisor_ref_id: pool_a
+        endpoint: "http://100.64.30.2:8000"
+        health_path: "/readyz"
+        metrics_path: "/metrics"
+        telemetry_adapter: nki_gateway_prometheus
+        hbm_budget_gib: 960.0
+        max_context_tokens: 32768
+        use_patch: true
+        parallelism: { tp: 8, pp: 5, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: aws_trn2_lnc
+          chips: 10
+          lnc_config: 2
+          visible_lnc_cores: "16-23,32-63"
+          interstage_transport: posix_shm_stage_workers
+
+  # --- Sliced Specialist Pools (NVIDIA MIG + AMD CPX + Trainium2 Pool C) ---
+  - pool_id: pool-planner-nvidia-mig
+    display_name: "Flamo Planner 32B AWQ (H100 NVL MIG 4g.47gb)"
+    model_id: flamo-planner-32b-awq
+    upstream_model_id: flamo-planner-32b-awq
+    hf_repo: Qwen/Qwen2.5-32B-Instruct-AWQ
+    role: planner
+    sla_tier: realtime
+    vendor: nvidia
+    fabric_domain_id: fabric-nvidia-h100nvl-01
+    weight_dtype: awq_int4
+    require_native_quant: false
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: economy
+    priority: 10
+    slices:
+      - slice_id: brev-h100nvl-01-mig-4g
+        node_id: brev-h100nvl-01
+        hypervisor_ref_id: planner_32b_awq
+        endpoint: "http://100.64.10.2:8001"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 46.79
+        max_context_tokens: 32768
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_mig
+          gpu_indices: [2]
+          numa_node: 1
+          mig_profile: "4g.47gb"
+          mig_slice_id: slice_4g
+
+  - pool_id: pool-embed-amd-cpx
+    display_name: "BGE-M3 Embedding BF16 (MI355X CPX Slice 4)"
+    model_id: bge-m3-bf16
+    upstream_model_id: bge-m3-bf16
+    hf_repo: BAAI/bge-m3
+    role: embedding
+    sla_tier: realtime
+    vendor: amd
+    fabric_domain_id: fabric-amd-mi355x-cpx-01
+    weight_dtype: bf16
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: ROCM_BOX_USE_PATCH
+    cost_tier: economy
+    priority: 10
+    slices:
+      - slice_id: amd-mi355x-cpx-01-embed
+        node_id: amd-mi355x-cpx-01
+        hypervisor_ref_id: vm_embed_bf16
+        endpoint: "http://100.64.20.2:30001"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 36.0
+        max_context_tokens: 8192
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: amd_cpx
+          gpu_indices: [0]
+          numa_node: 0
+          compute_mode: CPX
+          memory_mode: NPS4
+          xcd_slice_indices: [4]
+
+  - pool_id: pool-embed-aws-trn2
+    display_name: "BGE-M3 Embedding BF16 (AWS Trainium2 Pool C DP=8)"
+    model_id: bge-m3-bf16
+    upstream_model_id: bge-m3-bf16
+    hf_repo: BAAI/bge-m3
+    role: embedding
+    sla_tier: batch
+    vendor: aws_neuron
+    fabric_domain_id: fabric-aws-trn2-torus-02
+    weight_dtype: bf16
+    require_native_quant: true
+    engine: nxdi_custom
+    patch_mode: surgical
+    patch_env_var: NKI_KERNEL_POLICY
+    cost_tier: spot_burst
+    priority: 20
+    slices:
+      - slice_id: aws-trn2-02-pool-c
+        node_id: aws-trn2-02
+        hypervisor_ref_id: pool_c
+        endpoint: "http://100.64.30.2:8002"
+        health_path: "/readyz"
+        metrics_path: "/metrics"
+        telemetry_adapter: nki_gateway_prometheus
+        hbm_budget_gib: 192.0
+        max_context_tokens: 8192
+        use_patch: true
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 8 }
+        hardware_slice:
+          kind: aws_trn2_lnc
+          chips: 2
+          lnc_config: 2
+          visible_lnc_cores: "24-31"
+          interstage_transport: none
+
+  - pool_id: pool-guard-amd-cpx
+    display_name: "Llama-Guard-3-8B FP8-OCP (MI355X CPX Slice 5)"
+    model_id: llama-guard-3-8b
+    upstream_model_id: llama-guard-3-8b-fp8-ocp
+    hf_repo: meta-llama/Llama-Guard-3-8B
+    role: guardrail
+    sla_tier: realtime
+    vendor: amd
+    fabric_domain_id: fabric-amd-mi355x-cpx-01
+    weight_dtype: fp8_ocp
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: ROCM_BOX_USE_PATCH
+    cost_tier: economy
+    priority: 10
+    slices:
+      - slice_id: amd-mi355x-cpx-01-guard
+        node_id: amd-mi355x-cpx-01
+        hypervisor_ref_id: vm_guard_fp8
+        endpoint: "http://100.64.20.2:30002"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 36.0
+        max_context_tokens: 16384
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: amd_cpx
+          gpu_indices: [0]
+          numa_node: 0
+          compute_mode: CPX
+          memory_mode: NPS4
+          xcd_slice_indices: [5]
+
+models:
+  - model_id: flamo-deepseek-v4-750b
+    display_name: "Flamo DeepSeek-V4.1 750B Frontier"
+    aliases: ["deepseek-v4.1-flash-1214", "flamo-deepseek-engram-750b"]
+    capabilities: [chat, reasoning, coding, tools]
+    default_sla_tier: realtime
+    pool_ids: [pool-deepseek-nvidia-b300, pool-deepseek-amd-mi355x, pool-deepseek-aws-trn2]
+    api_protocols: [openai_chat, openai_completions, anthropic_messages]
+
+  - model_id: flamo-glm-5.4-750b
+    display_name: "Flamo GLM-5.4 750B Looped Transformer"
+    aliases: ["glm-5.4-mxfp4", "flamo-glm54-loop-744b"]
+    capabilities: [chat, reasoning, coding, tools]
+    default_sla_tier: realtime
+    pool_ids: [pool-glm54-nvidia-b300, pool-glm54-amd-mi355x, pool-glm54-aws-trn2]
+    api_protocols: [openai_chat, openai_completions, anthropic_messages]
+
+  - model_id: ergo-1.1t-mxfp4
+    display_name: "Ergo 1.1T MXFP4 Reasoning (Trainium2)"
+    aliases: ["ergo-1.1t"]
+    capabilities: [chat, reasoning, coding, tools]
+    default_sla_tier: standard
+    pool_ids: [pool-ergo-aws-trn2]
+    api_protocols: [openai_chat, anthropic_messages]
+
+  - model_id: flamo-planner-32b-awq
+    display_name: "Flamo Planner 32B AWQ"
+    aliases: ["planner-32b"]
+    capabilities: [chat, tools]
+    default_sla_tier: realtime
+    pool_ids: [pool-planner-nvidia-mig]
+    api_protocols: [openai_chat, anthropic_messages]
+
+  - model_id: bge-m3-bf16
+    display_name: "BGE-M3 Multilingual Embeddings"
+    aliases: ["BAAI/bge-m3"]
+    capabilities: [embeddings]
+    default_sla_tier: realtime
+    pool_ids: [pool-embed-amd-cpx, pool-embed-aws-trn2]
+    api_protocols: [openai_embeddings]
+
+  - model_id: llama-guard-3-8b
+    display_name: "Llama-Guard-3 8B Safety Classifier"
+    aliases: ["guard-8b"]
+    capabilities: [guardrail]
+    default_sla_tier: realtime
+    pool_ids: [pool-guard-amd-cpx]
+    api_protocols: [openai_chat]

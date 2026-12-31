@@ -1,0 +1,367 @@
+# SPDX-License-Identifier: Apache-2.0
+# Flagship Preset 3: Surgical Kernel Canary (USE_PATCH=1 vs USE_PATCH=0) with Auto-Rollback to 0%
+# Experiment 1 (NVIDIA B300_SXM): split_and_shadow (10% live + 25% async shadow)
+# Experiment 2 (AMD MI355X):      pure shadow (0% live risk + 50% async shadow mirror)
+apiVersion: magic-box-mesh/v1
+kind: MeshConfig
+
+metadata:
+  name: canary-surgical-patch
+  cluster_id: flamo-canary-gate2
+  environment: staging
+  preset: canary_surgical_patch
+  owner: flamo-kernels
+  revision: v0.1.0-gate1
+  labels:
+    experiment_type: surgical-kernel-canary
+    killswitch_contract: USE_PATCH
+
+network:
+  mode: tailscale
+  listen_data_plane: "100.64.50.10:8080"
+  listen_admin: "127.0.0.1:9090"
+  require_private_bind: true
+  allow_public_bind: false
+  allowed_cidrs:
+    - "100.64.0.0/10"
+    - "127.0.0.0/8"
+  tailscale:
+    tailnet_cidr: "100.64.0.0/10"
+    magic_dns_suffix: "flamo.ts.net"
+    router_acl_tag: "tag:magic-box-mesh"
+    worker_acl_tag: "tag:magic-box-worker"
+    enforce_acl_tags: true
+    use_tailscale_ssh: true
+  ssh:
+    default_user: ubuntu
+    port: 22
+    identity_file_env: MAGIC_BOX_SSH_KEY
+    strict_host_key: accept-new
+  auth:
+    data_plane_bearer_env: MESH_API_KEY
+    admin_bearer_env: MESH_ADMIN_TOKEN
+    admin_api_key_env: "MAGIC_BOX_ADMIN_API_KEY"
+
+routing:
+  algorithm: composite_kv_queue_cost
+  weights:
+    w_cache: 0.40
+    w_queue: 0.55
+    w_cost: 0.05
+  normalization:
+    prefix_block_bytes: 128
+    prefix_max_blocks: 256
+    prefix_min_blocks: 1
+    prefix_cache_capacity: 65536
+    prefix_cache_ttl_sec: 300
+    max_queue_ref: 16
+    kv_soft_cap: 0.80
+    kv_hard_cap: 0.95
+    epsilon_tie_band: 0.02
+    cost_tier_scores:
+      spot_burst: 0.15
+      economy: 0.35
+      workhorse: 0.65
+      flagship: 1.00
+  sticky_session_header: "X-MagicBox-Session-ID"
+  vendor_pin_header: "X-MagicBox-Vendor"
+  allow_cross_vendor_l7_fallback: false
+  max_request_body_bytes: 16777216
+  max_pre_first_byte_retries: 2
+  upstream_connect_timeout_ms: 2000
+  upstream_response_header_timeout_ms: 15000
+  downstream_write_timeout_ms: 15000
+  shutdown_drain_timeout_ms: 30000
+
+telemetry:
+  enabled: true
+  scrape_interval_ms: 500
+  scrape_timeout_ms: 300
+  stale_after_ms: 1500
+  concurrency_limit: 16
+  max_scrape_body_bytes: 4194304
+
+circuit_breaker:
+  enabled: true
+  ttft_timeout_ms: 15000
+  max_tbt_stall_ms: 4000
+  consecutive_stalls_to_trip: 1
+  consecutive_5xx_to_trip: 2
+  window_sec: 30
+  min_window_samples: 5
+  zombie_rate_threshold: 0.50
+  open_cooldown_ms: 60000
+  max_cooldown_ms: 120000
+  half_open_max_probes: 1
+  half_open_probe:
+    enabled: true
+    endpoint_path: "/v1/chat/completions"
+    prompt: "ping"
+    max_tokens: 4
+    probe_timeout_ms: 5000
+    success_threshold: 2
+  eject_scope: slice
+  no_healthy_backends_mode: fail_closed
+
+canary:
+  enabled: true
+  header_override: "X-MagicBox-Canary"
+  max_concurrent_shadow: 16
+  experiments:
+    - experiment_id: exp-cuda-b300-engram-patch
+      enabled: true
+      model_id: flamo-deepseek-engram-750b
+      baseline_pool_id: pool-b300-deepseek-vanilla
+      canary_pool_id: pool-b300-deepseek-surgical
+      mode: split_and_shadow
+      traffic_split_pct: 10.0
+      shadow_sample_pct: 25.0
+      shadow_timeout_ms: 10000
+      session_stickiness: true
+      require_matched_sku: true
+      auto_rollback:
+        enabled: true
+        min_requests_window: 20
+        window_sec: 60
+        max_error_rate_pct: 1.0
+        max_ttft_ratio_vs_baseline: 1.50
+        max_tbt_ratio_vs_baseline: 1.35
+        max_zombie_trips_in_window: 1
+        sticky_rollback: true
+        rollback_action: set_split_zero_and_quarantine
+
+    - experiment_id: exp-rocm-mi355x-aiter-patch
+      enabled: true
+      model_id: deepseek-v4.1-flash-1214
+      baseline_pool_id: pool-mi355x-deepseek-vanilla
+      canary_pool_id: pool-mi355x-deepseek-surgical
+      mode: shadow
+      traffic_split_pct: 0.0
+      shadow_sample_pct: 50.0
+      shadow_timeout_ms: 10000
+      session_stickiness: true
+      require_matched_sku: true
+      auto_rollback:
+        enabled: true
+        min_requests_window: 20
+        window_sec: 60
+        max_error_rate_pct: 1.0
+        max_ttft_ratio_vs_baseline: 1.50
+        max_tbt_ratio_vs_baseline: 1.35
+        max_zombie_trips_in_window: 1
+        sticky_rollback: true
+        rollback_action: set_split_zero_and_quarantine
+
+fabric_domains:
+  - domain_id: fabric-canary-b300-01
+    vendor: nvidia
+    interconnect_kind: nvswitch_5
+    collective_stack: nccl
+    scope: intra_node
+    node_ids: [brev-b300-canary-01]
+
+  - domain_id: fabric-canary-mi355x-01
+    vendor: amd
+    interconnect_kind: xgmi_k4
+    collective_stack: rccl
+    scope: intra_node
+    node_ids: [amd-mi355x-canary-01]
+
+nodes:
+  - node_id: brev-b300-canary-01
+    display_name: "Brev 8x B300 SXM (Island 0 Vanilla vs Island 1 Surgical)"
+    provider: nvidia_brev
+    region: brev-us-west
+    vendor: nvidia
+    sku: B300_SXM
+    arch: sm_103a
+    device_count: 8
+    hbm_gib_per_device: 268.59
+    fabric_domain_id: fabric-canary-b300-01
+    tailscale_ip: "100.64.50.1"
+    ssh_host: "brev-b300-canary-01.flamo.ts.net"
+    hypervisor:
+      kind: cuda-magic-box
+      stack_config_ref: "cuda-magic-box/configs/stacks/dual_750b_8x_b300.yaml"
+      partition_summary: "ab_4+4_vanilla_vs_surgical"
+    cost:
+      cost_tier: flagship
+      hourly_usd: null
+      pricing_source: unpriced
+
+  - node_id: amd-mi355x-canary-01
+    display_name: "AMD 8x MI355X (Island A Vanilla vs Island B Surgical)"
+    provider: amd_dev_cloud
+    region: amd-us-central
+    vendor: amd
+    sku: MI355X
+    arch: gfx950
+    device_count: 8
+    hbm_gib_per_device: 288.0
+    fabric_domain_id: fabric-canary-mi355x-01
+    tailscale_ip: "100.64.50.2"
+    ssh_host: "amd-mi355x-canary-01.flamo.ts.net"
+    hypervisor:
+      kind: rocm-magic-box
+      stack_config_ref: "rocm-magic-box/configs/stacks/dual_750b_mi355x.yaml"
+      partition_summary: "ab_4+4_spx_vanilla_vs_surgical"
+    cost:
+      cost_tier: workhorse
+      hourly_usd: null
+      pricing_source: unpriced
+
+pools:
+  # --- NVIDIA B300 A/B Pools (matched 4-GPU NUMA islands on same node) ---
+  - pool_id: pool-b300-deepseek-vanilla
+    display_name: "B300 DeepSeek-750B Baseline (CUDA_BOX_USE_PATCH=0)"
+    model_id: flamo-deepseek-engram-750b
+    upstream_model_id: flamo-deepseek-engram-750b
+    hf_repo: flamo-ai/deepseek-engram-750b-nvfp4
+    role: flagship_reasoning
+    sla_tier: realtime
+    vendor: nvidia
+    fabric_domain_id: fabric-canary-b300-01
+    weight_dtype: nvfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: flagship
+    priority: 10
+    slices:
+      - slice_id: b300-canary-01-vanilla
+        node_id: brev-b300-canary-01
+        hypervisor_ref_id: deepseek_v4_engram_750b_vanilla
+        endpoint: "http://100.64.50.1:8000"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1074.36
+        max_context_tokens: 131072
+        use_patch: false
+        parallelism: { tp: 4, pp: 1, ep: 4, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [0, 1, 2, 3]
+          numa_node: 0
+
+  - pool_id: pool-b300-deepseek-surgical
+    display_name: "B300 DeepSeek-750B Surgical Canary (CUDA_BOX_USE_PATCH=1)"
+    model_id: flamo-deepseek-engram-750b
+    upstream_model_id: flamo-deepseek-engram-750b
+    hf_repo: flamo-ai/deepseek-engram-750b-nvfp4
+    role: canary_surgical
+    sla_tier: realtime
+    vendor: nvidia
+    fabric_domain_id: fabric-canary-b300-01
+    weight_dtype: nvfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: surgical
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: flagship
+    priority: 20
+    slices:
+      - slice_id: b300-canary-01-surgical
+        node_id: brev-b300-canary-01
+        hypervisor_ref_id: deepseek_v4_engram_750b_surgical
+        endpoint: "http://100.64.50.1:8001"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1074.36
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 4, pp: 1, ep: 4, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [4, 5, 6, 7]
+          numa_node: 1
+
+  # --- AMD MI355X A/B Pools (matched 4-GPU K4 xGMI islands on same node) ---
+  - pool_id: pool-mi355x-deepseek-vanilla
+    display_name: "MI355X DeepSeek-V4.1 Baseline (ROCM_BOX_USE_PATCH=0)"
+    model_id: deepseek-v4.1-flash-1214
+    upstream_model_id: deepseek-v4.1-flash-1214
+    hf_repo: deepseek-ai/DeepSeek-V4.1-Flash-1214
+    role: flagship_reasoning
+    sla_tier: realtime
+    vendor: amd
+    fabric_domain_id: fabric-canary-mi355x-01
+    weight_dtype: mxfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: ROCM_BOX_USE_PATCH
+    cost_tier: workhorse
+    priority: 10
+    slices:
+      - slice_id: mi355x-canary-01-vanilla
+        node_id: amd-mi355x-canary-01
+        hypervisor_ref_id: island_a_vanilla
+        endpoint: "http://100.64.50.2:30000"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1152.0
+        max_context_tokens: 131072
+        use_patch: false
+        parallelism: { tp: 4, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: amd_spx
+          gpu_indices: [0, 1, 2, 3]
+          numa_node: 0
+          compute_mode: SPX
+          memory_mode: NPS1
+
+  - pool_id: pool-mi355x-deepseek-surgical
+    display_name: "MI355X DeepSeek-V4.1 Surgical Shadow (ROCM_BOX_USE_PATCH=1)"
+    model_id: deepseek-v4.1-flash-1214
+    upstream_model_id: deepseek-v4.1-flash-1214
+    hf_repo: deepseek-ai/DeepSeek-V4.1-Flash-1214
+    role: canary_surgical
+    sla_tier: realtime
+    vendor: amd
+    fabric_domain_id: fabric-canary-mi355x-01
+    weight_dtype: mxfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: surgical
+    patch_env_var: ROCM_BOX_USE_PATCH
+    cost_tier: workhorse
+    priority: 20
+    slices:
+      - slice_id: mi355x-canary-01-surgical
+        node_id: amd-mi355x-canary-01
+        hypervisor_ref_id: island_b_surgical
+        endpoint: "http://100.64.50.2:30001"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1152.0
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 4, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: amd_spx
+          gpu_indices: [4, 5, 6, 7]
+          numa_node: 1
+          compute_mode: SPX
+          memory_mode: NPS1
+
+models:
+  - model_id: flamo-deepseek-engram-750b
+    display_name: "Flamo DeepSeek-Engram 750B (Canary A/B)"
+    aliases: []
+    capabilities: [chat, reasoning, coding, tools]
+    default_sla_tier: realtime
+    pool_ids: [pool-b300-deepseek-vanilla, pool-b300-deepseek-surgical]
+    api_protocols: [openai_chat, anthropic_messages]
+
+  - model_id: deepseek-v4.1-flash-1214
+    display_name: "DeepSeek-V4.1-Flash MXFP4 (Shadow A/B)"
+    aliases: []
+    capabilities: [chat, reasoning, coding, tools]
+    default_sla_tier: realtime
+    pool_ids: [pool-mi355x-deepseek-vanilla, pool-mi355x-deepseek-surgical]
+    api_protocols: [openai_chat, anthropic_messages]

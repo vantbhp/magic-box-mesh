@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package emitter
+
+import (
+	"bytes"
+	"fmt"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/vantbhp/magic-box-mesh/internal/planner"
+	"go.yaml.in/yaml/v3"
+)
+
+type envEntry struct {
+	Name    string
+	Purpose string
+}
+
+func buildComposeArtifacts(cfg *planner.MeshConfig, imageRef string) ([]plannedArtifact, error) {
+	dataAddr, err := planner.ClassifyListenAddr(cfg.Network.ListenDataPlane)
+	if err != nil {
+		return nil, fmt.Errorf("emitter: invalid listen_data_plane %q: %w", cfg.Network.ListenDataPlane, err)
+	}
+	adminAddr, err := planner.ClassifyListenAddr(cfg.Network.ListenAdmin)
+	if err != nil {
+		return nil, fmt.Errorf("emitter: invalid listen_admin %q: %w", cfg.Network.ListenAdmin, err)
+	}
+
+	if err := ensureExplicitComposeBind("listen_data_plane", dataAddr, cfg); err != nil {
+		return nil, err
+	}
+	if err := ensureExplicitComposeBind("listen_admin", adminAddr, cfg); err != nil {
+		return nil, err
+	}
+
+	envEntries, err := collectComposeEnvEntries(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	composeBytes := renderComposeYAML(cfg, imageRef, dataAddr, adminAddr, envEntries)
+	envExampleBytes := renderEnvExample(cfg, envEntries)
+	meshYAMLBytes, err := renderCanonicalMeshYAML(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	return []plannedArtifact{
+		{
+			RelPath: "docker-compose.mesh.yml",
+			Kind:    "compose",
+			Mode:    0o644,
+			Content: composeBytes,
+		},
+		{
+			RelPath: ".env.mesh.example",
+			Kind:    "env_example",
+			Mode:    0o644,
+			Content: envExampleBytes,
+		},
+		{
+			RelPath: "mesh.yaml",
+			Kind:    "mesh_config",
+			Mode:    0o644,
+			Content: meshYAMLBytes,
+		},
+	}, nil
+}
+
+func ensureExplicitComposeBind(field string, addr planner.AddrClassification, cfg *planner.MeshConfig) error {
+	if addr.Host == "" || !addr.IP.IsValid() || addr.IP.IsUnspecified() || addr.Class == planner.AddrClassWildcardPublic {
+		return fmt.Errorf("emitter: refusing wildcard port binding for %s (%q); specify an explicit private IP", field, addr.Raw)
+	}
+	if addr.Class == planner.AddrClassLinkLocal {
+		return fmt.Errorf("emitter: refusing link-local port binding for %s (%q)", field, addr.Raw)
+	}
+	if addr.Class == planner.AddrClassPublicRoutable && (planner.IsPrivateBindRequired(cfg) || !cfg.Network.AllowPublicBind) {
+		return fmt.Errorf("emitter: refusing public port binding for %s (%q) while private bind is required", field, addr.Raw)
+	}
+	return nil
+}
+
+func collectComposeEnvEntries(cfg *planner.MeshConfig) ([]envEntry, error) {
+	byName := make(map[string][]string)
+	addEnv := func(name, purpose string) error {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return nil
+		}
+		if !envVarNameRE.MatchString(trimmed) {
+			return fmt.Errorf("emitter: invalid environment variable name %q", trimmed)
+		}
+		byName[trimmed] = append(byName[trimmed], purpose)
+		return nil
+	}
+
+	if cfg.Network.Auth != nil {
+		if err := addEnv(cfg.Network.Auth.DataPlaneBearerEnv, "data-plane bearer token"); err != nil {
+			return nil, err
+		}
+		if err := addEnv(cfg.Network.Auth.AdminBearerEnv, "admin-plane bearer token"); err != nil {
+			return nil, err
+		}
+		if err := addEnv(cfg.Network.Auth.AdminAPIKeyEnv, "admin-plane API key"); err != nil {
+			return nil, err
+		}
+	}
+
+	// Collect slice API key env vars in deterministic pool/slice order.
+	sortedPools := make([]planner.PoolConfig, len(cfg.Pools))
+	copy(sortedPools, cfg.Pools)
+	sort.Slice(sortedPools, func(i, j int) bool { return sortedPools[i].PoolID < sortedPools[j].PoolID })
+	for _, p := range sortedPools {
+		sortedSlices := make([]planner.SliceConfig, len(p.Slices))
+		copy(sortedSlices, p.Slices)
+		sort.Slice(sortedSlices, func(i, j int) bool { return sortedSlices[i].SliceID < sortedSlices[j].SliceID })
+		for _, sl := range sortedSlices {
+			if err := addEnv(sl.APIKeyEnv, fmt.Sprintf("upstream API key for slice %s", sl.SliceID)); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	names := make([]string, 0, len(byName))
+	for k := range byName {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+
+	entries := make([]envEntry, 0, len(names))
+	for _, name := range names {
+		purposes := byName[name]
+		sort.Strings(purposes)
+		entries = append(entries, envEntry{
+			Name:    name,
+			Purpose: strings.Join(dedupeSortedStrings(purposes), "; "),
+		})
+	}
+	return entries, nil
+}
+
+func renderComposeYAML(
+	cfg *planner.MeshConfig,
+	imageRef string,
+	dataAddr planner.AddrClassification,
+	adminAddr planner.AddrClassification,
+	envEntries []envEntry,
+) []byte {
+	dataHostPort := net.JoinHostPort(dataAddr.Host, strconv.Itoa(dataAddr.Port))
+	adminHostPort := net.JoinHostPort(adminAddr.Host, strconv.Itoa(adminAddr.Port))
+	dataPortStr := strconv.Itoa(dataAddr.Port)
+	adminPortStr := strconv.Itoa(adminAddr.Port)
+	containerName := "magic-box-mesh-" + sanitizeSlug(cfg.Metadata.Name)
+
+	var b bytes.Buffer
+	b.WriteString("# SPDX-License-Identifier: Apache-2.0\n")
+	fmt.Fprintf(&b, "# Generated by magic-box-mesh/%s for mesh %q (cluster_id=%s).\n", defaultImageTag(), cfg.Metadata.Name, cfg.Metadata.ClusterID)
+	b.WriteString("# Zero-K8s hardened Compose deployment (non-root distroless, read-only rootfs, explicit private binds).\n")
+	b.WriteString("# Prepare secrets before starting:\n")
+	b.WriteString("#   cp .env.mesh.example .env.mesh && chmod 0600 .env.mesh\n")
+	b.WriteString("#   docker compose -f docker-compose.mesh.yml --env-file .env.mesh up -d\n\n")
+
+	b.WriteString("services:\n")
+	b.WriteString("  magic-box-mesh:\n")
+	fmt.Fprintf(&b, "    image: %q\n", imageRef)
+	fmt.Fprintf(&b, "    container_name: %q\n", containerName)
+	b.WriteString("    restart: unless-stopped\n")
+	b.WriteString("    user: \"65532:65532\"\n")
+	b.WriteString("    read_only: true\n")
+	b.WriteString("    cap_drop:\n")
+	b.WriteString("      - ALL\n")
+	b.WriteString("    security_opt:\n")
+	b.WriteString("      - no-new-privileges:true\n")
+	b.WriteString("    tmpfs:\n")
+	b.WriteString("      - /tmp:rw,noexec,nosuid,size=16m\n")
+	b.WriteString("    command:\n")
+	b.WriteString("      - \"serve\"\n")
+	b.WriteString("      - \"--mesh\"\n")
+	b.WriteString("      - \"/etc/magic-box-mesh/mesh.yaml\"\n")
+	b.WriteString("      - \"--log-format\"\n")
+	b.WriteString("      - \"json\"\n")
+	b.WriteString("    ports:\n")
+	fmt.Fprintf(&b, "      - \"%s:%s\"\n", dataHostPort, dataPortStr)
+	fmt.Fprintf(&b, "      - \"%s:%s\"\n", adminHostPort, adminPortStr)
+	b.WriteString("    volumes:\n")
+	b.WriteString("      - \"./mesh.yaml:/etc/magic-box-mesh/mesh.yaml:ro\"\n")
+	b.WriteString("    environment:\n")
+	b.WriteString("      - \"MAGIC_BOX_MESH_CONFIG=/etc/magic-box-mesh/mesh.yaml\"\n")
+	for _, entry := range envEntries {
+		fmt.Fprintf(&b, "      - \"%s=${%s:?set in .env.mesh}\"\n", entry.Name, entry.Name)
+	}
+	b.WriteString("    healthcheck:\n")
+	fmt.Fprintf(&b, "      test: [\"CMD\", \"/usr/local/bin/magic-box-mesh\", \"healthcheck\", \"--url\", \"http://%s/healthz\"]\n", adminHostPort)
+	b.WriteString("      interval: 15s\n")
+	b.WriteString("      timeout: 5s\n")
+	b.WriteString("      retries: 3\n")
+	b.WriteString("      start_period: 10s\n")
+	b.WriteString("    logging:\n")
+	b.WriteString("      driver: json-file\n")
+	b.WriteString("      options:\n")
+	b.WriteString("        max-size: \"10m\"\n")
+	b.WriteString("        max-file: \"3\"\n")
+	return b.Bytes()
+}
+
+func renderEnvExample(cfg *planner.MeshConfig, envEntries []envEntry) []byte {
+	var b bytes.Buffer
+	b.WriteString("# SPDX-License-Identifier: Apache-2.0\n")
+	fmt.Fprintf(&b, "# Secret environment template for magic-box-mesh (%s / %s)\n", cfg.Metadata.Name, cfg.Metadata.ClusterID)
+	b.WriteString("# Copy to .env.mesh, populate tokens locally, and restrict permissions:\n")
+	b.WriteString("#   cp .env.mesh.example .env.mesh\n")
+	b.WriteString("#   chmod 0600 .env.mesh\n")
+	b.WriteString("# Never commit .env.mesh or embed raw secrets in mesh.yaml.\n\n")
+
+	if len(envEntries) == 0 {
+		b.WriteString("# No bearer or upstream slice API key environment variables configured in mesh.yaml.\n")
+	} else {
+		b.WriteString("# Router authentication and upstream slice credentials:\n")
+		for _, entry := range envEntries {
+			fmt.Fprintf(&b, "# %s\n", entry.Purpose)
+			fmt.Fprintf(&b, "%s=\n", entry.Name)
+		}
+	}
+
+	sshKeyEnv := "MAGIC_BOX_SSH_KEY"
+	if cfg.Network.SSH != nil && strings.TrimSpace(cfg.Network.SSH.IdentityFileEnv) != "" {
+		sshKeyEnv = strings.TrimSpace(cfg.Network.SSH.IdentityFileEnv)
+	}
+	b.WriteString("\n# Bare-metal SSH operator private key path (file should be chmod 0600):\n")
+	fmt.Fprintf(&b, "%s=\n", sshKeyEnv)
+
+	if cfg.Network.Mode == planner.NetworkTailscale || cfg.Network.Tailscale != nil {
+		b.WriteString("\n# Ephemeral Tailscale auth key for tailscale_up.sh (never hardcode):\n")
+		b.WriteString("TS_AUTHKEY=\n")
+	}
+	return b.Bytes()
+}
+
+func renderCanonicalMeshYAML(cfg *planner.MeshConfig) ([]byte, error) {
+	var yamlBuf bytes.Buffer
+	enc := yaml.NewEncoder(&yamlBuf)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfg); err != nil {
+		_ = enc.Close()
+		return nil, fmt.Errorf("emitter: encode canonical mesh.yaml: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return nil, fmt.Errorf("emitter: finalize canonical mesh.yaml: %w", err)
+	}
+
+	var b bytes.Buffer
+	b.WriteString("# SPDX-License-Identifier: Apache-2.0\n")
+	fmt.Fprintf(&b, "# Canonical emitted MeshConfig snapshot for %s (cluster_id=%s)\n", cfg.Metadata.Name, cfg.Metadata.ClusterID)
+	b.Write(yamlBuf.Bytes())
+	return b.Bytes(), nil
+}

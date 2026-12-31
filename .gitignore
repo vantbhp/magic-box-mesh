@@ -1,0 +1,33 @@
+# Go build outputs, test binaries & coverage
+build/
+reports/
+dist/
+/magic-box-mesh
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+
+# Python caches (hygiene & report scripts)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+
+# Local secrets & emitted credentials
+.env
+.env.*
+*.key
+*.pem
+tskey*
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

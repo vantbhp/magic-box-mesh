@@ -1,0 +1,1268 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package router
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/textproto"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/vantbhp/magic-box-mesh/internal/breaker"
+	"github.com/vantbhp/magic-box-mesh/internal/canary"
+	"github.com/vantbhp/magic-box-mesh/internal/planner"
+)
+
+// Fixed 32 KiB buffer pool with strict capacity guard on Get and Put (TRAP-02).
+var proxyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, DefaultProxyBufferSize)
+		return &b
+	},
+}
+
+func borrowProxyBuf() *[]byte {
+	p, ok := proxyBufPool.Get().(*[]byte)
+	if !ok || p == nil || cap(*p) != DefaultProxyBufferSize {
+		b := make([]byte, DefaultProxyBufferSize)
+		return &b
+	}
+	*p = (*p)[:DefaultProxyBufferSize]
+	return p
+}
+
+func releaseProxyBuf(p *[]byte) {
+	if p == nil || cap(*p) != DefaultProxyBufferSize {
+		return
+	}
+	*p = (*p)[:DefaultProxyBufferSize]
+	proxyBufPool.Put(p)
+}
+
+var hopByHopHeaders = map[string]bool{
+	"Connection":          true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Proxy-Authorization": true,
+	"Proxy-Connection":    true,
+	"Te":                  true,
+	"Trailer":             true,
+	"Transfer-Encoding":   true,
+	"Upgrade":             true,
+}
+
+var strippedClientAuthHeaders = map[string]bool{
+	"Authorization":   true,
+	"Cookie":          true,
+	"X-Api-Key":       true,
+	"X-Admin-Api-Key": true,
+	"Accept-Encoding": true,
+	"Host":            true,
+	"Content-Length":  true,
+}
+
+var terminalStreamAbortEvent = []byte(
+	"event: error\ndata: {\"error\":{\"type\":\"upstream_stream_interrupted\",\"code\":\"stream_aborted\"}}\n\n",
+)
+
+type inferenceMeta struct {
+	Model  string `json:"model"`
+	Stream bool   `json:"stream"`
+}
+
+type preCommitResult struct {
+	resp           *http.Response
+	cancelUpstream context.CancelFunc
+	isSSE          bool
+	preCommitBuf   []byte
+	alreadyEOF     bool
+	seenSemantic   bool
+	watchdog       *breaker.StreamBudgetWatchdog
+	parser         *SSEParser
+	classifier     *SSEEventClassifier
+	ttftMs         float64
+	lastTokenAt    time.Time
+	tbtSumMs       float64
+	tbtCount       int
+}
+
+type preCommitError struct {
+	err            error
+	outcome        breaker.OutcomeKind
+	statusCode     int
+	retryable      bool
+	clientCanceled bool
+}
+
+func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rt.stats.totalRequests.Add(1)
+
+		// FOUNDER LOCK #2a: Enforce optional constant-time data-plane bearer auth.
+		if !rt.authorizeDataPlane(w, r) {
+			return
+		}
+
+		// Enforce 4-state operational readiness gate (LOADING / DRAINING / EMPTY -> 503).
+		opState := rt.OperationalState()
+		if opState == OpStateLoading || opState == OpStateDraining || opState == OpStateEmpty {
+			rt.stats.rejected503.Add(1)
+			w.Header().Set("Retry-After", "2")
+			w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "mesh_not_ready",
+				fmt.Sprintf("mesh router is in %s state", opState))
+			return
+		}
+
+		// FOUNDER LOCK #2a: Bound request body with http.MaxBytesReader before touching upstream.
+		maxBody := rt.maxBodyBytes()
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		reqBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				rt.stats.rejected413.Add(1)
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error",
+					"request_body_too_large", "request body exceeds maximum allowed size")
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+				"invalid_request_body", "failed to read request body")
+			return
+		}
+
+		var meta inferenceMeta
+		if err := json.Unmarshal(reqBody, &meta); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+				"invalid_json", "request body must be valid JSON")
+			return
+		}
+		reqModel := strings.TrimSpace(meta.Model)
+		if reqModel == "" {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+				"missing_model", "request JSON must specify a non-empty model")
+			return
+		}
+
+		logicalModelID, allCands, ok := rt.resolveModelCandidates(reqModel)
+		if !ok || len(allCands) == 0 {
+			writeJSONError(w, http.StatusNotFound, "invalid_request_error",
+				"model_not_found", fmt.Sprintf("model %q is not configured in this mesh", reqModel))
+			return
+		}
+
+		// Enforce optional fail-closed vendor pinning header (X-MagicBox-Vendor / X-MBM-Vendor).
+		candidates := allCands
+		if pinnedVendor, pinned := rt.requestedVendorPin(r); pinned {
+			filtered := make([]Candidate, 0, len(allCands))
+			for _, c := range allCands {
+				if c.Pool.Vendor == pinnedVendor {
+					filtered = append(filtered, c)
+				}
+			}
+			if len(filtered) == 0 {
+				rt.stats.rejected503.Add(1)
+				w.Header().Set("Retry-After", "2")
+				w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+				writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+					"no_candidates_for_pinned_vendor",
+					fmt.Sprintf("no slices available for model %q on pinned vendor %q", logicalModelID, pinnedVendor))
+				return
+			}
+			candidates = filtered
+		}
+
+		// Evaluate canary routing and asynchronous shadow mirroring decision.
+		sessionKey := strings.TrimSpace(r.Header.Get(rt.stickySessionHeader()))
+		canaryOverride := strings.TrimSpace(r.Header.Get(rt.canaryOverrideHeader()))
+		var canaryDec canary.Decision
+		if rt.canaries != nil {
+			canaryDec = rt.canaries.Decide(logicalModelID, sessionKey, canaryOverride)
+		}
+
+		primaryCandidates := candidates
+		var baselineFallback []Candidate
+		if canaryDec.TargetPoolID != "" {
+			poolFiltered := filterCandidatesByPool(candidates, canaryDec.TargetPoolID)
+			if len(poolFiltered) > 0 {
+				primaryCandidates = poolFiltered
+			} else if canaryDec.RolledBack {
+				// Rolled back experiment with pinned vendor excluding baseline pool -> fail closed.
+				rt.stats.rejected503.Add(1)
+				w.Header().Set("Retry-After", "2")
+				writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+					"no_healthy_backends", "no baseline slices match routing constraints")
+				return
+			}
+
+			// Allow baseline fallback when canary pool has zero healthy slices, unless explicitly forced.
+			overrideLower := strings.ToLower(canaryOverride)
+			isForcedCanary := overrideLower == "force" || overrideLower == "canary"
+			if canaryDec.Role == canary.RoleCanary && !canaryDec.RolledBack && !isForcedCanary {
+				if expStatus, hasExp := rt.canaries.Status(canaryDec.ExperimentID); hasExp && expStatus.BaselinePoolID != "" {
+					baselineFallback = filterCandidatesByPool(candidates, expStatus.BaselinePoolID)
+				}
+			}
+		}
+
+		// TRAP-06: Skip shadow dispatch whenever incoming request already carries X-MagicBox-Shadow.
+		if canaryDec.ShouldShadow && canaryDec.ShadowPoolID != "" && rt.canaries != nil &&
+			strings.TrimSpace(r.Header.Get(HeaderShadow)) == "" {
+			rt.maybeDispatchShadow(r, reqBody, canaryDec)
+		}
+
+		// Extract prefix keys and look up warm affinity ONCE outside the admission lock.
+		weights := rt.resolveWeights(logicalModelID, r.Header.Get(HeaderSLATier))
+		var prefixKeys []BlockHash
+		var prefixScores map[string]float64
+		if rt.prefix != nil {
+			prefixKeys = rt.prefix.ExtractKeys(endpointKind, logicalModelID, reqBody)
+			candSliceIDs := make([]string, 0, len(candidates))
+			for _, c := range candidates {
+				candSliceIDs = append(candSliceIDs, c.Slice.SliceID)
+			}
+			prefixScores = rt.prefix.Lookup(prefixKeys, candSliceIDs)
+		}
+
+		// Phase 1: Pre-Commit loop (STRUCTURAL BARRIER: w is NEVER passed to attemptPreCommit).
+		maxAttempts := 1 + rt.maxPreFirstByteRetries()
+		tried := make(map[string]bool, maxAttempts)
+		activePool := primaryCandidates
+		activeCanaryRole := canaryDec.Role
+		switchedToBaseline := false
+
+		var lastErr *preCommitError
+
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			if r.Context().Err() != nil {
+				rt.stats.clientCancellations.Add(1)
+				return
+			}
+
+			chosen, releaseAttempt, acquired := rt.selectAndAcquire(
+				logicalModelID,
+				activePool,
+				prefixScores,
+				weights,
+				tried,
+			)
+			if !acquired && !switchedToBaseline && len(baselineFallback) > 0 {
+				switchedToBaseline = true
+				activePool = baselineFallback
+				activeCanaryRole = canary.RoleBaseline
+				chosen, releaseAttempt, acquired = rt.selectAndAcquire(
+					logicalModelID,
+					activePool,
+					prefixScores,
+					weights,
+					tried,
+				)
+			}
+			if !acquired {
+				break
+			}
+
+			if attempt > 0 {
+				rt.stats.preFirstByteRetries.Add(1)
+			}
+
+			res, attemptErr := rt.attemptPreCommit(r, chosen.Candidate, reqBody, reqModel, meta.Stream)
+			if attemptErr == nil {
+				// Phase 2: Commit Barrier — hand off to commitAndStream with NO retry loop or candidates.
+				effectiveDec := canaryDec
+				effectiveDec.Role = activeCanaryRole
+				rt.commitAndStream(w, r, res, chosen.Candidate, effectiveDec, prefixKeys, releaseAttempt)
+				return
+			}
+
+			// Pre-commit attempt failed: release admission slot and record fault immediately.
+			releaseAttempt()
+			lastErr = attemptErr
+
+			if attemptErr.clientCanceled || r.Context().Err() != nil {
+				rt.stats.clientCancellations.Add(1)
+				rt.recordOutcome(chosen.Candidate.Slice.SliceID, canaryDec.ExperimentID, activeCanaryRole,
+					breaker.RequestOutcome{
+						Kind:       breaker.OutcomeClientCanceled,
+						ObservedAt: rt.clock(),
+					}, 0, 0)
+				return
+			}
+
+			if attemptErr.outcome != "" {
+				rt.recordOutcome(chosen.Candidate.Slice.SliceID, canaryDec.ExperimentID, activeCanaryRole,
+					breaker.RequestOutcome{
+						Kind:       attemptErr.outcome,
+						StatusCode: attemptErr.statusCode,
+						ObservedAt: rt.clock(),
+					}, 0, 0)
+			}
+
+			if !attemptErr.retryable {
+				break
+			}
+		}
+
+		// All pre-commit attempts exhausted without writing a single byte to w.
+		rt.stats.rejected503.Add(1)
+		w.Header().Set("Retry-After", "2")
+		w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.OperationalState())))
+		errMsg := "no healthy upstream slices available to serve request"
+		if lastErr != nil && lastErr.err != nil {
+			errMsg = fmt.Sprintf("upstream unavailable after pre-commit attempts: %v", lastErr.err)
+		}
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "upstream_unavailable", errMsg)
+	}
+}
+
+// selectAndAcquire atomically runs ScoreCandidates -> epsilon-tie P2C -> breaker.Allow -> IncInFlight
+// inside a sub-microsecond per-model mutex that is NEVER held across network I/O (TRAP-04).
+func (rt *meshRouter) selectAndAcquire(
+	logicalModelID string,
+	pool []Candidate,
+	prefixScores map[string]float64,
+	weights planner.ScoreWeights,
+	tried map[string]bool,
+) (ScoredCandidate, func(), bool) {
+	mu := rt.modelAdmissionMutex(logicalModelID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	remaining := make([]Candidate, 0, len(pool))
+	for _, c := range pool {
+		if !tried[c.Slice.SliceID] {
+			remaining = append(remaining, c)
+		}
+	}
+	if len(remaining) == 0 {
+		return ScoredCandidate{}, nil, false
+	}
+
+	now := rt.clock()
+	scored := ScoreCandidates(remaining, prefixScores, rt.metrics, weights, rt.cfg.Routing.Normalization, now)
+	if len(scored) == 0 {
+		return ScoredCandidate{}, nil, false
+	}
+	sortByAlgorithm(scored, rt.cfg.Routing.Algorithm)
+
+	eps := rt.cfg.Routing.Normalization.EpsilonTieBand
+	for len(scored) > 0 {
+		idx := selectFromScored(scored, eps, rt.randIntN)
+		chosen := scored[idx]
+		sliceID := chosen.Candidate.Slice.SliceID
+
+		allowed := true
+		releaseBreaker := func() {}
+		if rt.breakers != nil {
+			allowed, releaseBreaker = rt.breakers.Allow(sliceID)
+		}
+
+		tried[sliceID] = true
+		if !allowed {
+			scored = append(scored[:idx], scored[idx+1:]...)
+			continue
+		}
+
+		if rt.metrics != nil {
+			rt.metrics.IncInFlight(sliceID)
+		}
+
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				releaseBreaker()
+				if rt.metrics != nil {
+					rt.metrics.DecInFlight(sliceID)
+				}
+			})
+		}
+		return chosen, release, true
+	}
+
+	return ScoredCandidate{}, nil, false
+}
+
+// attemptPreCommit performs Phase 1 against ONE candidate slice.
+// By design it does NOT accept http.ResponseWriter, making pre-commit response writes
+// or comment leakage structurally impossible (TRAP-01).
+func (rt *meshRouter) attemptPreCommit(
+	r *http.Request,
+	cand Candidate,
+	reqBody []byte,
+	reqModel string,
+	isStreamReq bool,
+) (*preCommitResult, *preCommitError) {
+	// TRAP-13: Per-attempt immutable top-level JSON "model" rewrite without mutating reqBody.
+	attemptBody := reqBody
+	if cand.Pool.UpstreamModelID != "" && cand.Pool.UpstreamModelID != reqModel {
+		rewritten, err := rewriteTopLevelModel(reqBody, cand.Pool.UpstreamModelID)
+		if err != nil {
+			return nil, &preCommitError{
+				err:       err,
+				retryable: false,
+			}
+		}
+		attemptBody = rewritten
+	}
+
+	targetURL := buildUpstreamURL(cand.Slice.Endpoint, r.URL.Path, r.URL.RawQuery)
+	upstreamCtx, cancelUpstream := context.WithCancel(r.Context())
+
+	upReq, err := http.NewRequestWithContext(upstreamCtx, r.Method, targetURL, bytes.NewReader(attemptBody))
+	if err != nil {
+		cancelUpstream()
+		return nil, &preCommitError{
+			err:       err,
+			outcome:   breaker.OutcomeTransportError,
+			retryable: true,
+		}
+	}
+	upReq.ContentLength = int64(len(attemptBody))
+	rt.populateUpstreamHeaders(upReq.Header, r.Header, cand.Slice.APIKeyEnv)
+
+	startTime := rt.clock()
+	// #nosec G704 -- upstream slice endpoints are validated by planner.Validate and redirects are disabled
+	resp, err := rt.httpClient.Do(upReq)
+	if err != nil {
+		cancelUpstream()
+		if r.Context().Err() != nil {
+			return nil, &preCommitError{
+				err:            r.Context().Err(),
+				outcome:        breaker.OutcomeClientCanceled,
+				clientCanceled: true,
+			}
+		}
+		return nil, &preCommitError{
+			err:       err,
+			outcome:   breaker.OutcomeTransportError,
+			retryable: true,
+		}
+	}
+
+	transferred := false
+	defer func() {
+		if !transferred {
+			_ = resp.Body.Close()
+			cancelUpstream()
+		}
+	}()
+
+	// TRAP-08: Reject upstream 3xx redirects without following or forwarding Location headers.
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, int64(maxErrorDrainBytes)))
+		return nil, &preCommitError{
+			err:        fmt.Errorf("upstream redirect blocked: HTTP %d", resp.StatusCode),
+			outcome:    breaker.OutcomeTransportError,
+			statusCode: resp.StatusCode,
+			retryable:  true,
+		}
+	}
+
+	// Pre-commit retryable upstream status codes: 429 / 502 / 503 / 504.
+	if isRetryableStatus(resp.StatusCode) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, int64(maxErrorDrainBytes)))
+		var kind breaker.OutcomeKind
+		if resp.StatusCode >= http.StatusInternalServerError {
+			kind = breaker.OutcomeHTTP5xx
+		}
+		return nil, &preCommitError{
+			err:        fmt.Errorf("upstream returned retryable HTTP %d", resp.StatusCode),
+			outcome:    kind,
+			statusCode: resp.StatusCode,
+			retryable:  true,
+		}
+	}
+
+	ttftTimeout := rt.ttftTimeout()
+	tbtTimeout := rt.tbtTimeout()
+
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	isSSE := strings.Contains(contentType, "text/event-stream")
+	if !isSSE && isStreamReq && resp.StatusCode == http.StatusOK && contentType == "" {
+		isSSE = true
+	}
+
+	bufPtr := borrowProxyBuf()
+	defer releaseProxyBuf(bufPtr)
+	buf := *bufPtr
+
+	// Non-streaming path: wait under TTFTTimeout for first response chunk before committing.
+	if !isSSE {
+		var timedOut atomic.Bool
+		timer := time.AfterFunc(ttftTimeout, func() {
+			timedOut.Store(true)
+			cancelUpstream()
+		})
+		n, readErr := resp.Body.Read(buf)
+		timer.Stop()
+
+		if r.Context().Err() != nil {
+			return nil, &preCommitError{
+				err:            r.Context().Err(),
+				outcome:        breaker.OutcomeClientCanceled,
+				clientCanceled: true,
+			}
+		}
+
+		if timedOut.Load() && n == 0 {
+			return nil, &preCommitError{
+				err:       breaker.ErrTTFTTimeout,
+				outcome:   breaker.OutcomeTTFTZombie,
+				retryable: true,
+			}
+		}
+
+		if readErr != nil && !errors.Is(readErr, io.EOF) && n == 0 {
+			return nil, &preCommitError{
+				err:       readErr,
+				outcome:   breaker.OutcomeTransportError,
+				retryable: true,
+			}
+		}
+
+		if resp.StatusCode == http.StatusOK && resp.ContentLength != 0 && n == 0 && errors.Is(readErr, io.EOF) {
+			return nil, &preCommitError{
+				err:       io.ErrUnexpectedEOF,
+				outcome:   breaker.OutcomeTransportError,
+				retryable: true,
+			}
+		}
+
+		ttftMs := float64(rt.clock().Sub(startTime).Microseconds()) / 1000.0
+		if ttftMs < 0 {
+			ttftMs = 0
+		}
+
+		res := &preCommitResult{
+			resp:           resp,
+			cancelUpstream: cancelUpstream,
+			isSSE:          false,
+			preCommitBuf:   bytes.Clone(buf[:n]),
+			alreadyEOF:     errors.Is(readErr, io.EOF),
+			ttftMs:         ttftMs,
+		}
+		transferred = true
+		return res, nil
+	}
+
+	// SSE streaming path: wait under TTFT budget for the first semantic or terminal SSE event.
+	watchdog := breaker.NewStreamBudgetWatchdog(ttftTimeout, tbtTimeout)
+	parser := NewSSEParser(MaxSSELineBytes)
+	classifier := NewSSEEventClassifier(MaxSSELineBytes)
+
+	preCommitBuf := make([]byte, 0, 4096)
+	committed := false
+	seenSemantic := false
+	lastSkippedComment := false
+	lastLineBuffered := false
+	var ttftMs float64
+	var lastTokenAt time.Time
+	var tbtSumMs float64
+	var tbtCount int
+
+	handleLine := func(line, rawEOL []byte) error {
+		kind := classifier.ClassifyLine(line)
+		watchdog.OnFrame(kind)
+
+		if !committed {
+			if isSSECommentLine(line) {
+				lastSkippedComment = true
+				lastLineBuffered = false
+				return nil
+			}
+			if len(line) == 0 && lastSkippedComment {
+				lastSkippedComment = false
+				lastLineBuffered = false
+				return nil
+			}
+			if len(line) == 0 && len(preCommitBuf) == 0 {
+				lastLineBuffered = false
+				return nil
+			}
+			lastSkippedComment = false
+		}
+
+		if len(preCommitBuf)+len(line)+len(rawEOL) > maxPreCommitBufferBytes {
+			return ErrPreCommitBuffer
+		}
+		preCommitBuf = append(preCommitBuf, line...)
+		preCommitBuf = append(preCommitBuf, rawEOL...)
+		lastLineBuffered = true
+
+		if kind == breaker.SSEFrameSemanticToken || kind == breaker.SSEFrameTerminal {
+			now := rt.clock()
+			if !committed {
+				committed = true
+				ttftMs = float64(now.Sub(startTime).Microseconds()) / 1000.0
+				if ttftMs < 0 {
+					ttftMs = 0
+				}
+				lastTokenAt = now
+				if kind == breaker.SSEFrameSemanticToken || isJSONSSELine(line) {
+					seenSemantic = true
+				}
+			} else if kind == breaker.SSEFrameSemanticToken {
+				if !lastTokenAt.IsZero() {
+					deltaMs := float64(now.Sub(lastTokenAt).Microseconds()) / 1000.0
+					if deltaMs > 0 {
+						tbtSumMs += deltaMs
+						tbtCount++
+					}
+				}
+				lastTokenAt = now
+			}
+		}
+
+		return nil
+	}
+
+	handleSplitLF := func() error {
+		if !lastLineBuffered && !committed {
+			return nil
+		}
+		if len(preCommitBuf)+1 > maxPreCommitBufferBytes {
+			return ErrPreCommitBuffer
+		}
+		preCommitBuf = append(preCommitBuf, '\n')
+		return nil
+	}
+
+	for {
+		if r.Context().Err() != nil {
+			return nil, &preCommitError{
+				err:            r.Context().Err(),
+				outcome:        breaker.OutcomeClientCanceled,
+				clientCanceled: true,
+			}
+		}
+
+		rem := watchdog.BeforeRead()
+		if rem <= 0 && !watchdog.Disarmed() {
+			return nil, &preCommitError{
+				err:       breaker.ErrTTFTTimeout,
+				outcome:   breaker.OutcomeTTFTZombie,
+				retryable: true,
+			}
+		}
+
+		var timedOut atomic.Bool
+		timer := time.AfterFunc(rem, func() {
+			timedOut.Store(true)
+			cancelUpstream()
+		})
+		t0 := rt.clock()
+		n, readErr := resp.Body.Read(buf)
+		elapsed := rt.clock().Sub(t0)
+		timer.Stop()
+
+		if timedOut.Load() && r.Context().Err() == nil && elapsed < rem {
+			elapsed = rem
+		}
+		watchdog.AfterRead(elapsed)
+
+		if r.Context().Err() != nil {
+			return nil, &preCommitError{
+				err:            r.Context().Err(),
+				outcome:        breaker.OutcomeClientCanceled,
+				clientCanceled: true,
+			}
+		}
+
+		if n > 0 {
+			if feedErr := parser.Feed(buf[:n], handleLine, handleSplitLF); feedErr != nil {
+				return nil, &preCommitError{
+					err:       feedErr,
+					outcome:   breaker.OutcomeTransportError,
+					retryable: true,
+				}
+			}
+		}
+
+		if errors.Is(readErr, io.EOF) {
+			if eofErr := parser.FlushEOF(handleLine); eofErr != nil {
+				return nil, &preCommitError{
+					err:       eofErr,
+					outcome:   breaker.OutcomeTransportError,
+					retryable: true,
+				}
+			}
+			if tailKind := classifier.FlushEvent(); tailKind != breaker.SSEFrameIgnore {
+				watchdog.OnFrame(tailKind)
+				if !committed && (tailKind == breaker.SSEFrameSemanticToken || tailKind == breaker.SSEFrameTerminal) {
+					committed = true
+					seenSemantic = tailKind == breaker.SSEFrameSemanticToken
+				}
+			}
+		}
+
+		if committed {
+			// Preserve any partial line tail at the end of this chunk for exact downstream framing.
+			if pending := parser.PendingBytes(); len(pending) > 0 {
+				preCommitBuf = append(preCommitBuf, pending...)
+			}
+			res := &preCommitResult{
+				resp:           resp,
+				cancelUpstream: cancelUpstream,
+				isSSE:          true,
+				preCommitBuf:   preCommitBuf,
+				alreadyEOF:     errors.Is(readErr, io.EOF),
+				seenSemantic:   seenSemantic,
+				watchdog:       watchdog,
+				parser:         parser,
+				classifier:     classifier,
+				ttftMs:         ttftMs,
+				lastTokenAt:    lastTokenAt,
+				tbtSumMs:       tbtSumMs,
+				tbtCount:       tbtCount,
+			}
+			transferred = true
+			return res, nil
+		}
+
+		if watchdog.TimedOut() {
+			return nil, &preCommitError{
+				err:       breaker.ErrTTFTTimeout,
+				outcome:   breaker.OutcomeTTFTZombie,
+				retryable: true,
+			}
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil, &preCommitError{
+					err:       io.ErrUnexpectedEOF,
+					outcome:   breaker.OutcomeTransportError,
+					retryable: true,
+				}
+			}
+			return nil, &preCommitError{
+				err:       readErr,
+				outcome:   breaker.OutcomeTransportError,
+				retryable: true,
+			}
+		}
+	}
+}
+
+// commitAndStream executes Phase 2 after commit. It receives NO candidate list and NO
+// retry loop, making post-commit retry structurally impossible (TRAP-01).
+func (rt *meshRouter) commitAndStream(
+	w http.ResponseWriter,
+	r *http.Request,
+	res *preCommitResult,
+	cand Candidate,
+	canaryDec canary.Decision,
+	prefixKeys []BlockHash,
+	releaseAttempt func(),
+) {
+	rt.stats.activeStreams.Add(1)
+	defer func() {
+		rt.stats.activeStreams.Add(-1)
+		res.cancelUpstream()
+		_ = res.resp.Body.Close()
+		releaseAttempt()
+	}()
+
+	sliceID := cand.Slice.SliceID
+
+	// TRAP-07: Record streaming prefix affinity ONLY once first semantic token arrived on healthy HTTP 200.
+	if res.isSSE && res.seenSemantic && res.resp.StatusCode == http.StatusOK &&
+		!canaryDec.RolledBack && rt.prefix != nil && len(prefixKeys) > 0 {
+		rt.prefix.Record(sliceID, prefixKeys)
+	}
+
+	copySafeResponseHeaders(w.Header(), res.resp.Header, res.isSSE)
+	w.Header().Set(HeaderSelectedNode, cand.Node.NodeID)
+	w.Header().Set(HeaderSelectedPool, cand.Pool.PoolID)
+	w.Header().Set(HeaderSelectedSlice, sliceID)
+	w.Header().Set(HeaderSelectedVendor, string(cand.Pool.Vendor))
+	w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.OperationalState())))
+	if canaryDec.Role != "" && canaryDec.Role != canary.RoleNone {
+		w.Header().Set(HeaderCanaryRole, string(canaryDec.Role))
+	}
+
+	rc := http.NewResponseController(w)
+	downstreamTimeout := rt.downstreamWriteTimeout()
+
+	// COMMIT BARRIER: write HTTP status header and initial buffered chunk.
+	setDownstreamDeadline(rc, downstreamTimeout)
+	w.WriteHeader(res.resp.StatusCode)
+	if len(res.preCommitBuf) > 0 {
+		if _, writeErr := w.Write(res.preCommitBuf); writeErr != nil {
+			clearDownstreamDeadline(rc)
+			rt.stats.clientCancellations.Add(1)
+			rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+				breaker.RequestOutcome{Kind: breaker.OutcomeClientCanceled, ObservedAt: rt.clock()}, 0, 0)
+			return
+		}
+		if res.isSSE {
+			_ = rc.Flush()
+		}
+	}
+	clearDownstreamDeadline(rc)
+
+	if res.alreadyEOF {
+		rt.finishCommittedOutcome(res, cand, canaryDec, prefixKeys)
+		return
+	}
+
+	bufPtr := borrowProxyBuf()
+	defer releaseProxyBuf(bufPtr)
+	buf := *bufPtr
+
+	if !res.isSSE {
+		rt.streamNonSSEBody(w, r, rc, res, cand, canaryDec, prefixKeys, buf, downstreamTimeout)
+		return
+	}
+
+	// Post-commit SSE streaming loop with upstream read-only TBT budget accounting (TRAP-05).
+	tbtSumMs := res.tbtSumMs
+	tbtCount := res.tbtCount
+	lastTokenAt := res.lastTokenAt
+
+	onPostLine := func(line, _ []byte) error {
+		kind := res.classifier.ClassifyLine(line)
+		res.watchdog.OnFrame(kind)
+		if kind == breaker.SSEFrameSemanticToken {
+			now := rt.clock()
+			if !lastTokenAt.IsZero() {
+				deltaMs := float64(now.Sub(lastTokenAt).Microseconds()) / 1000.0
+				if deltaMs > 0 {
+					tbtSumMs += deltaMs
+					tbtCount++
+				}
+			}
+			lastTokenAt = now
+		}
+		return nil
+	}
+
+	abortPostCommit := func(kind breaker.OutcomeKind) {
+		rt.stats.postFirstByteAborts.Add(1)
+		if rt.prefix != nil && len(prefixKeys) > 0 {
+			rt.prefix.EvictKeysForSlice(sliceID, prefixKeys)
+		}
+		if r.Context().Err() == nil {
+			setDownstreamDeadline(rc, min(downstreamTimeout, 2*time.Second))
+			_, _ = w.Write(terminalStreamAbortEvent)
+			_ = rc.Flush()
+			clearDownstreamDeadline(rc)
+		}
+		res.cancelUpstream()
+		_ = res.resp.Body.Close()
+
+		avgTBT := 0.0
+		if tbtCount > 0 {
+			avgTBT = tbtSumMs / float64(tbtCount)
+		}
+		rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+			breaker.RequestOutcome{
+				Kind:       kind,
+				StatusCode: res.resp.StatusCode,
+				TTFTMs:     res.ttftMs,
+				TBTMs:      avgTBT,
+				ObservedAt: rt.clock(),
+			}, res.ttftMs, avgTBT)
+	}
+
+	for {
+		if r.Context().Err() != nil {
+			rt.stats.clientCancellations.Add(1)
+			rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+				breaker.RequestOutcome{Kind: breaker.OutcomeClientCanceled, ObservedAt: rt.clock()}, 0, 0)
+			return
+		}
+
+		rem := res.watchdog.BeforeRead()
+		if rem <= 0 && !res.watchdog.Disarmed() {
+			abortPostCommit(res.watchdog.TimeoutOutcome())
+			return
+		}
+
+		var timedOut atomic.Bool
+		timer := time.AfterFunc(rem, func() {
+			timedOut.Store(true)
+			res.cancelUpstream()
+		})
+		t0 := rt.clock()
+		n, readErr := res.resp.Body.Read(buf)
+		elapsed := rt.clock().Sub(t0)
+		timer.Stop()
+
+		if timedOut.Load() && r.Context().Err() == nil && elapsed < rem {
+			elapsed = rem
+		}
+		// TRAP-05: Only upstream Read() time is subtracted from watchdog budget.
+		res.watchdog.AfterRead(elapsed)
+
+		if r.Context().Err() != nil {
+			rt.stats.clientCancellations.Add(1)
+			rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+				breaker.RequestOutcome{Kind: breaker.OutcomeClientCanceled, ObservedAt: rt.clock()}, 0, 0)
+			return
+		}
+
+		if n > 0 {
+			if feedErr := res.parser.Feed(buf[:n], onPostLine, nil); feedErr != nil {
+				abortPostCommit(breaker.OutcomeTransportError)
+				return
+			}
+
+			// Downstream write is strictly outside watchdog accounting and governed by its own deadline.
+			setDownstreamDeadline(rc, downstreamTimeout)
+			_, writeErr := w.Write(buf[:n])
+			if writeErr == nil {
+				_ = rc.Flush()
+			}
+			clearDownstreamDeadline(rc)
+
+			if writeErr != nil {
+				rt.stats.clientCancellations.Add(1)
+				rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+					breaker.RequestOutcome{Kind: breaker.OutcomeClientCanceled, ObservedAt: rt.clock()}, 0, 0)
+				return
+			}
+		}
+
+		if res.watchdog.TimedOut() {
+			abortPostCommit(res.watchdog.TimeoutOutcome())
+			return
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				_ = res.parser.FlushEOF(onPostLine)
+				res.watchdog.OnFrame(res.classifier.FlushEvent())
+				res.tbtSumMs = tbtSumMs
+				res.tbtCount = tbtCount
+				rt.finishCommittedOutcome(res, cand, canaryDec, prefixKeys)
+				return
+			}
+
+			if res.watchdog.Disarmed() {
+				res.tbtSumMs = tbtSumMs
+				res.tbtCount = tbtCount
+				rt.finishCommittedOutcome(res, cand, canaryDec, prefixKeys)
+				return
+			}
+
+			outcomeKind := breaker.OutcomeTransportError
+			if timedOut.Load() {
+				outcomeKind = res.watchdog.TimeoutOutcome()
+			}
+			abortPostCommit(outcomeKind)
+			return
+		}
+	}
+}
+
+func (rt *meshRouter) streamNonSSEBody(
+	w http.ResponseWriter,
+	r *http.Request,
+	rc *http.ResponseController,
+	res *preCommitResult,
+	cand Candidate,
+	canaryDec canary.Decision,
+	prefixKeys []BlockHash,
+	buf []byte,
+	downstreamTimeout time.Duration,
+) {
+	sliceID := cand.Slice.SliceID
+	readTimeout := rt.ttftTimeout()
+
+	for {
+		if r.Context().Err() != nil {
+			rt.stats.clientCancellations.Add(1)
+			rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+				breaker.RequestOutcome{Kind: breaker.OutcomeClientCanceled, ObservedAt: rt.clock()}, 0, 0)
+			return
+		}
+
+		timer := time.AfterFunc(readTimeout, res.cancelUpstream)
+		n, readErr := res.resp.Body.Read(buf)
+		timer.Stop()
+
+		if r.Context().Err() != nil {
+			rt.stats.clientCancellations.Add(1)
+			rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+				breaker.RequestOutcome{Kind: breaker.OutcomeClientCanceled, ObservedAt: rt.clock()}, 0, 0)
+			return
+		}
+
+		if n > 0 {
+			setDownstreamDeadline(rc, downstreamTimeout)
+			_, writeErr := w.Write(buf[:n])
+			clearDownstreamDeadline(rc)
+			if writeErr != nil {
+				rt.stats.clientCancellations.Add(1)
+				rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+					breaker.RequestOutcome{Kind: breaker.OutcomeClientCanceled, ObservedAt: rt.clock()}, 0, 0)
+				return
+			}
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				rt.finishCommittedOutcome(res, cand, canaryDec, prefixKeys)
+				return
+			}
+			rt.stats.postFirstByteAborts.Add(1)
+			rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+				breaker.RequestOutcome{
+					Kind:       breaker.OutcomeTransportError,
+					StatusCode: res.resp.StatusCode,
+					ObservedAt: rt.clock(),
+				}, res.ttftMs, 0)
+			return
+		}
+	}
+}
+
+func (rt *meshRouter) finishCommittedOutcome(
+	res *preCommitResult,
+	cand Candidate,
+	canaryDec canary.Decision,
+	prefixKeys []BlockHash,
+) {
+	sliceID := cand.Slice.SliceID
+	avgTBT := 0.0
+	if res.tbtCount > 0 {
+		avgTBT = res.tbtSumMs / float64(res.tbtCount)
+	}
+
+	switch {
+	case res.resp.StatusCode >= http.StatusOK && res.resp.StatusCode < http.StatusMultipleChoices:
+		// TRAP-07: Non-streaming prefix affinity is recorded only on HTTP 200 completion.
+		if !res.isSSE && res.resp.StatusCode == http.StatusOK && !canaryDec.RolledBack &&
+			rt.prefix != nil && len(prefixKeys) > 0 {
+			rt.prefix.Record(sliceID, prefixKeys)
+		}
+		rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+			breaker.RequestOutcome{
+				Kind:       breaker.OutcomeSuccess,
+				StatusCode: res.resp.StatusCode,
+				TTFTMs:     res.ttftMs,
+				TBTMs:      avgTBT,
+				ObservedAt: rt.clock(),
+			}, res.ttftMs, avgTBT)
+
+	case res.resp.StatusCode >= http.StatusInternalServerError:
+		rt.recordOutcome(sliceID, canaryDec.ExperimentID, canaryDec.Role,
+			breaker.RequestOutcome{
+				Kind:       breaker.OutcomeHTTP5xx,
+				StatusCode: res.resp.StatusCode,
+				TTFTMs:     res.ttftMs,
+				TBTMs:      avgTBT,
+				ObservedAt: rt.clock(),
+			}, res.ttftMs, avgTBT)
+	default:
+		// 4xx client errors do not penalize healthy backend circuits.
+	}
+}
+
+func (rt *meshRouter) recordOutcome(
+	sliceID string,
+	experimentID string,
+	canaryRole canary.Role,
+	outcome breaker.RequestOutcome,
+	ttftMs float64,
+	tbtMs float64,
+) {
+	if outcome.Kind == breaker.OutcomeClientCanceled {
+		return
+	}
+	if rt.breakers != nil {
+		rt.breakers.RecordOutcome(sliceID, outcome)
+	}
+	if rt.metrics != nil && outcome.Kind == breaker.OutcomeSuccess && (ttftMs > 0 || tbtMs > 0) {
+		rt.metrics.ObserveProxyLatency(sliceID, ttftMs, tbtMs)
+	}
+	if rt.canaries != nil && experimentID != "" &&
+		(canaryRole == canary.RoleBaseline || canaryRole == canary.RoleCanary) {
+		isZombie := outcome.Kind == breaker.OutcomeTTFTZombie || outcome.Kind == breaker.OutcomeTBTZombie
+		isErr := outcome.Kind != breaker.OutcomeSuccess
+		rt.canaries.RecordOutcome(experimentID, canary.OutcomeSample{
+			Role:         canaryRole,
+			IsShadow:     false,
+			IsError:      isErr,
+			IsZombieTrip: isZombie,
+			TTFTMs:       ttftMs,
+			TBTMs:        tbtMs,
+			ObservedAt:   outcome.ObservedAt,
+		})
+	}
+}
+
+func (rt *meshRouter) maybeDispatchShadow(r *http.Request, reqBody []byte, dec canary.Decision) {
+	shadowCands := rt.poolCandidates[dec.ShadowPoolID]
+	if len(shadowCands) == 0 {
+		return
+	}
+
+	var chosen *Candidate
+	for i := range shadowCands {
+		sid := shadowCands[i].Slice.SliceID
+		if rt.breakers != nil {
+			if st, ok := rt.breakers.Status(sid); ok && st.State != breaker.StateClosed {
+				continue
+			}
+		}
+		chosen = &shadowCands[i]
+		break
+	}
+	if chosen == nil {
+		return
+	}
+
+	corrID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
+	if corrID == "" {
+		corrID = "mbm-" + strconv.FormatUint(rt.reqSeq.Add(1), 10)
+	}
+
+	rt.canaries.DispatchShadow(canary.ShadowRequest{
+		ExperimentID:  dec.ExperimentID,
+		TargetPoolID:  dec.ShadowPoolID,
+		TargetSlice:   chosen.Slice,
+		UpstreamModel: chosen.Pool.UpstreamModelID,
+		Method:        r.Method,
+		Path:          r.URL.Path,
+		RawQuery:      r.URL.RawQuery,
+		Headers:       r.Header.Clone(),
+		Body:          reqBody,
+		CorrelationID: corrID,
+	})
+}
+
+func (rt *meshRouter) populateUpstreamHeaders(dst, src http.Header, apiKeyEnv string) {
+	connTokens := collectConnectionTokens(src)
+
+	for rawKey, vals := range src {
+		canon := textproto.CanonicalMIMEHeaderKey(rawKey)
+		if hopByHopHeaders[canon] || strippedClientAuthHeaders[canon] || connTokens[canon] {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(canon, v)
+		}
+	}
+
+	if dst.Get("Content-Type") == "" {
+		dst.Set("Content-Type", "application/json")
+	}
+
+	if apiKeyEnv != "" {
+		if token, ok := rt.envLookup(apiKeyEnv); ok && token != "" {
+			dst.Set("Authorization", "Bearer "+token)
+		}
+	}
+}
+
+func copySafeResponseHeaders(dst, src http.Header, isSSE bool) {
+	connTokens := collectConnectionTokens(src)
+	for rawKey, vals := range src {
+		canon := textproto.CanonicalMIMEHeaderKey(rawKey)
+		if hopByHopHeaders[canon] || connTokens[canon] {
+			continue
+		}
+		if isSSE && canon == "Content-Length" {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(canon, v)
+		}
+	}
+}
+
+func collectConnectionTokens(h http.Header) map[string]bool {
+	var tokens map[string]bool
+	for _, raw := range h.Values("Connection") {
+		for _, part := range strings.Split(raw, ",") {
+			cleaned := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(part))
+			if cleaned != "" {
+				if tokens == nil {
+					tokens = make(map[string]bool, 4)
+				}
+				tokens[cleaned] = true
+			}
+		}
+	}
+	return tokens
+}
+
+func rewriteTopLevelModel(reqBody []byte, upstreamModel string) ([]byte, error) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(reqBody, &payload); err != nil {
+		return nil, fmt.Errorf("parse JSON for model rewrite: %w", err)
+	}
+	encoded, err := json.Marshal(upstreamModel)
+	if err != nil {
+		return nil, fmt.Errorf("encode upstream model: %w", err)
+	}
+	payload["model"] = json.RawMessage(encoded)
+	return json.Marshal(payload)
+}
+
+func buildUpstreamURL(endpoint, path, rawQuery string) string {
+	base := strings.TrimRight(endpoint, "/")
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	if rawQuery != "" {
+		return base + path + "?" + rawQuery
+	}
+	return base + path
+}
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isJSONSSELine(line []byte) bool {
+	payload, ok := ParseSSEDataField(line)
+	if !ok {
+		return false
+	}
+	trimmed := bytes.TrimSpace(payload)
+	return len(trimmed) > 0 && trimmed[0] == '{'
+}
+
+func setDownstreamDeadline(rc *http.ResponseController, timeout time.Duration) {
+	if rc == nil || timeout <= 0 {
+		return
+	}
+	_ = rc.SetWriteDeadline(time.Now().Add(timeout))
+}
+
+func clearDownstreamDeadline(rc *http.ResponseController) {
+	if rc == nil {
+		return
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+}
+
+func filterCandidatesByPool(cands []Candidate, poolID string) []Candidate {
+	out := make([]Candidate, 0, len(cands))
+	for _, c := range cands {
+		if c.Pool.PoolID == poolID {
+			out = append(out, c)
+		}
+	}
+	return out
+}

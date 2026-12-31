@@ -1,0 +1,550 @@
+# SPDX-License-Identifier: Apache-2.0
+# Flagship Preset 2: Tiered NVIDIA Brev Topology (B300 SXM Flagship + H100 NVL Paired/MIG/MPS Economy)
+# Demonstrates SLA-tiered composite (w_cache, w_queue, w_cost) routing with zero fabricated hourly pricing.
+apiVersion: magic-box-mesh/v1
+kind: MeshConfig
+
+metadata:
+  name: brev-b300-h100nvl-tiered
+  cluster_id: flamo-brev-tiered-01
+  environment: production
+  preset: brev_b300_h100nvl_tiered
+  owner: flamo-infra
+  revision: v0.1.0-gate1
+  labels:
+    provider: nvidia-brev
+    routing_demo: composite-cost-cache-queue
+
+network:
+  mode: tailscale
+  listen_data_plane: "100.64.11.10:8080"
+  listen_admin: "127.0.0.1:9090"
+  require_private_bind: true
+  allow_public_bind: false
+  allowed_cidrs:
+    - "100.64.0.0/10"
+    - "127.0.0.0/8"
+  tailscale:
+    tailnet_cidr: "100.64.0.0/10"
+    magic_dns_suffix: "flamo.ts.net"
+    router_acl_tag: "tag:magic-box-mesh"
+    worker_acl_tag: "tag:magic-box-worker"
+    enforce_acl_tags: true
+    use_tailscale_ssh: true
+  ssh:
+    default_user: ubuntu
+    port: 22
+    identity_file_env: MAGIC_BOX_SSH_KEY
+    strict_host_key: accept-new
+  auth:
+    data_plane_bearer_env: MESH_API_KEY
+    admin_bearer_env: MESH_ADMIN_TOKEN
+    admin_api_key_env: "MAGIC_BOX_ADMIN_API_KEY"
+
+routing:
+  algorithm: composite_kv_queue_cost
+  weights:
+    w_cache: 0.30
+    w_queue: 0.50
+    w_cost: 0.20
+  sla_tier_weight_overrides:
+    realtime: { w_cache: 0.40, w_queue: 0.55, w_cost: 0.05 }
+    standard: { w_cache: 0.30, w_queue: 0.50, w_cost: 0.20 }
+    batch:    { w_cache: 0.15, w_queue: 0.35, w_cost: 0.50 }
+  normalization:
+    prefix_block_bytes: 128
+    prefix_max_blocks: 256
+    prefix_min_blocks: 1
+    prefix_cache_capacity: 65536
+    prefix_cache_ttl_sec: 300
+    max_queue_ref: 16
+    kv_soft_cap: 0.80
+    kv_hard_cap: 0.95
+    epsilon_tie_band: 0.02
+    cost_tier_scores:
+      spot_burst: 0.15
+      economy: 0.30
+      workhorse: 0.65
+      flagship: 1.00
+  sticky_session_header: "X-MagicBox-Session-ID"
+  vendor_pin_header: "X-MagicBox-Vendor"
+  allow_cross_vendor_l7_fallback: false
+  max_request_body_bytes: 16777216
+  max_pre_first_byte_retries: 2
+  upstream_connect_timeout_ms: 2000
+  upstream_response_header_timeout_ms: 15000
+  downstream_write_timeout_ms: 15000
+  shutdown_drain_timeout_ms: 30000
+
+telemetry:
+  enabled: true
+  scrape_interval_ms: 500
+  scrape_timeout_ms: 300
+  stale_after_ms: 1500
+  concurrency_limit: 16
+  max_scrape_body_bytes: 4194304
+
+circuit_breaker:
+  enabled: true
+  ttft_timeout_ms: 12000
+  max_tbt_stall_ms: 4000
+  consecutive_stalls_to_trip: 2
+  consecutive_5xx_to_trip: 3
+  window_sec: 30
+  min_window_samples: 5
+  zombie_rate_threshold: 0.50
+  open_cooldown_ms: 30000
+  max_cooldown_ms: 120000
+  half_open_max_probes: 1
+  half_open_probe:
+    enabled: true
+    endpoint_path: "/v1/chat/completions"
+    prompt: "ping"
+    max_tokens: 4
+    probe_timeout_ms: 4000
+    success_threshold: 2
+  eject_scope: slice
+  no_healthy_backends_mode: fail_closed
+
+canary:
+  enabled: false
+  header_override: "X-MagicBox-Canary"
+  max_concurrent_shadow: 16
+  experiments: []
+
+fabric_domains:
+  - domain_id: fabric-brev-b300-8x
+    vendor: nvidia
+    interconnect_kind: nvswitch_5
+    collective_stack: nccl
+    scope: intra_node
+    node_ids: [brev-b300-8x-01]
+
+  - domain_id: fabric-brev-b300-1x
+    vendor: nvidia
+    interconnect_kind: local_pcie
+    collective_stack: none_single_slice
+    scope: intra_node
+    node_ids: [brev-b300-1x-01]
+
+  - domain_id: fabric-brev-h100nvl-4x
+    vendor: nvidia
+    interconnect_kind: nvlink_bridge_pair
+    collective_stack: nccl
+    scope: intra_node
+    node_ids: [brev-h100nvl-4x-01]
+
+nodes:
+  - node_id: brev-b300-8x-01
+    display_name: "Brev 8x B300 SXM Flagship (Dual-750B NVFP4)"
+    provider: nvidia_brev
+    region: brev-us-west
+    vendor: nvidia
+    sku: B300_SXM
+    arch: sm_103a
+    device_count: 8
+    hbm_gib_per_device: 268.59
+    fabric_domain_id: fabric-brev-b300-8x
+    tailscale_ip: "100.64.11.1"
+    ssh_host: "brev-b300-8x-01.flamo.ts.net"
+    hypervisor:
+      kind: cuda-magic-box
+      stack_config_ref: "cuda-magic-box/configs/stacks/dual_750b_8x_b300.yaml"
+      partition_summary: "exclusive_4+4_nvswitch5"
+    cost:
+      cost_tier: flagship
+      hourly_usd: null
+      pricing_source: unpriced
+
+  - node_id: brev-b300-1x-01
+    display_name: "Brev 1x B300 SXM (MIG 4g.135gb + MPS-on-MIG 3g.135gb)"
+    provider: nvidia_brev
+    region: brev-us-west
+    vendor: nvidia
+    sku: B300_SXM
+    arch: sm_103a
+    device_count: 1
+    hbm_gib_per_device: 268.59
+    fabric_domain_id: fabric-brev-b300-1x
+    tailscale_ip: "100.64.11.2"
+    ssh_host: "brev-b300-1x-01.flamo.ts.net"
+    hypervisor:
+      kind: cuda-magic-box
+      stack_config_ref: "cuda-magic-box/configs/stacks/vmware_1x_b300_mps_on_mig.yaml"
+      partition_summary: "mig_4g135gb+mps_on_mig_3g135gb"
+    cost:
+      cost_tier: workhorse
+      hourly_usd: null
+      pricing_source: unpriced
+
+  - node_id: brev-h100nvl-4x-01
+    display_name: "Brev 4x H100 NVL (NVLink Pair [0,1] + MIG GPU2 + MPS GPU3)"
+    provider: nvidia_brev
+    region: brev-us-west
+    vendor: nvidia
+    sku: H100_NVL
+    arch: sm_90a
+    device_count: 4
+    hbm_gib_per_device: 93.58
+    fabric_domain_id: fabric-brev-h100nvl-4x
+    tailscale_ip: "100.64.11.3"
+    ssh_host: "brev-h100nvl-4x-01.flamo.ts.net"
+    hypervisor:
+      kind: cuda-magic-box
+      stack_config_ref: "cuda-magic-box/configs/stacks/hybrid_4x_h100nvl_pair_mig_mps.yaml"
+      partition_summary: "pair_01+mig_2_4g3g+mps_3_60_40"
+    cost:
+      cost_tier: economy
+      hourly_usd: null
+      pricing_source: unpriced
+
+pools:
+  # Tier 1: Flagship 750B Frontier on 8x B300
+  - pool_id: pool-b300-deepseek-750b
+    display_name: "DeepSeek-Engram 750B NVFP4 (B300 Island 0)"
+    model_id: flamo-deepseek-engram-750b
+    upstream_model_id: flamo-deepseek-engram-750b
+    hf_repo: flamo-ai/deepseek-engram-750b-nvfp4
+    role: flagship_reasoning
+    sla_tier: realtime
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-b300-8x
+    weight_dtype: nvfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: surgical
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: flagship
+    priority: 10
+    slices:
+      - slice_id: b300-8x-deepseek
+        node_id: brev-b300-8x-01
+        hypervisor_ref_id: deepseek_v4_engram_750b
+        endpoint: "http://100.64.11.1:8000"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 1074.36
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 4, pp: 1, ep: 4, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [0, 1, 2, 3]
+          numa_node: 0
+
+  # Tier 2: Agentic 120B tier (B300 MIG 4g.135gb workhorse vs H100 NVL Pair [0,1] economy)
+  - pool_id: pool-b300-agent-120b
+    display_name: "Flamo Agent 120B NVFP4 (1x B300 MIG 4g.135gb)"
+    model_id: flamo-agent-120b
+    upstream_model_id: flamo-flagship-120b-nvfp4
+    hf_repo: flamo-ai/flamo-agent-120b-nvfp4
+    role: workhorse_chat
+    sla_tier: realtime
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-b300-1x
+    weight_dtype: nvfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: surgical
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: workhorse
+    priority: 10
+    slices:
+      - slice_id: b300-1x-mig-4g-agent120b
+        node_id: brev-b300-1x-01
+        hypervisor_ref_id: flagship_120b_nvfp4
+        endpoint: "http://100.64.11.2:8000"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 134.30
+        max_context_tokens: 131072
+        use_patch: true
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_mig
+          gpu_indices: [0]
+          numa_node: 0
+          mig_profile: "4g.135gb"
+          mig_slice_id: slice_4g_dedicated
+
+  - pool_id: pool-h100nvl-agent-123b
+    display_name: "Flamo Agent 123B FP8 (H100 NVL Bridge Pair [0,1] TP=2)"
+    model_id: flamo-agent-120b
+    upstream_model_id: flamo-flagship-123b-fp8
+    hf_repo: mistralai/Mistral-Large-Instruct-2411
+    role: workhorse_chat
+    sla_tier: standard
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-h100nvl-4x
+    weight_dtype: fp8_e4m3
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: economy
+    priority: 20
+    slices:
+      - slice_id: h100nvl-pair01-agent123b
+        node_id: brev-h100nvl-4x-01
+        hypervisor_ref_id: flagship_123b_fp8
+        endpoint: "http://100.64.11.3:8000"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 187.16
+        max_context_tokens: 65536
+        use_patch: false
+        parallelism: { tp: 2, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [0, 1]
+          numa_node: 0
+
+  # Tier 3: Specialist Coder & Vision on B300 MPS-on-MIG 3g.135gb (80.0 + 53.4 = 133.4 <= 134.30 GiB)
+  - pool_id: pool-b300-coder-72b
+    display_name: "Flamo Coder 72B MXFP4 (B300 MPS-on-MIG 3g.135gb 60% SM)"
+    model_id: flamo-coder-specialist
+    upstream_model_id: flamo-coder-72b-mxfp4
+    hf_repo: Qwen/Qwen2.5-72B-Instruct
+    role: coder_specialist
+    sla_tier: standard
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-b300-1x
+    weight_dtype: mxfp4
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: workhorse
+    priority: 10
+    slices:
+      - slice_id: b300-1x-mps-on-mig-coder72b
+        node_id: brev-b300-1x-01
+        hypervisor_ref_id: coder_72b_mxfp4
+        endpoint: "http://100.64.11.2:8001"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 80.0
+        max_context_tokens: 65536
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_mps_on_mig
+          gpu_indices: [0]
+          numa_node: 0
+          mig_profile: "3g.135gb"
+          mig_slice_id: slice_3g_shared
+          mps_active_thread_pct: 60.0
+          mps_pinned_mem_limit_gib: 80.0
+
+  - pool_id: pool-h100nvl-coder-14b
+    display_name: "Flamo Coder 14B FP8 (H100 NVL GPU 2 MIG 3g.47gb)"
+    model_id: flamo-coder-specialist
+    upstream_model_id: flamo-coder-14b-fp8
+    hf_repo: Qwen/Qwen2.5-Coder-14B-Instruct
+    role: coder_specialist
+    sla_tier: batch
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-h100nvl-4x
+    weight_dtype: fp8_e4m3
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: economy
+    priority: 20
+    slices:
+      - slice_id: h100nvl-gpu2-mig3g-coder14b
+        node_id: brev-h100nvl-4x-01
+        hypervisor_ref_id: coder_14b_fp8
+        endpoint: "http://100.64.11.3:8002"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 46.79
+        max_context_tokens: 32768
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_mig
+          gpu_indices: [2]
+          numa_node: 1
+          mig_profile: "3g.47gb"
+          mig_slice_id: slice_3g
+
+  - pool_id: pool-b300-vision-32b
+    display_name: "Flamo Vision 32B FP8 (B300 MPS-on-MIG 3g.135gb 40% SM)"
+    model_id: flamo-vision-32b-fp8
+    upstream_model_id: flamo-vision-32b-fp8
+    hf_repo: Qwen/Qwen2.5-VL-32B-Instruct
+    role: workhorse_chat
+    sla_tier: batch
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-b300-1x
+    weight_dtype: fp8_e4m3
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: workhorse
+    priority: 10
+    slices:
+      - slice_id: b300-1x-mps-on-mig-vision32b
+        node_id: brev-b300-1x-01
+        hypervisor_ref_id: vision_32b_fp8
+        endpoint: "http://100.64.11.2:8002"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 53.4
+        max_context_tokens: 32768
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_mps_on_mig
+          gpu_indices: [0]
+          numa_node: 0
+          mig_profile: "3g.135gb"
+          mig_slice_id: slice_3g_shared
+          mps_active_thread_pct: 40.0
+          mps_pinned_mem_limit_gib: 53.4
+
+  # Tier 4: H100 NVL Economy Planner (MIG 4g.47gb) + Router/Guard (MPS GPU 3: 56.0 + 36.98 = 92.98 <= 93.58 GiB)
+  - pool_id: pool-h100nvl-planner-32b
+    display_name: "Flamo Planner 32B AWQ (H100 NVL MIG 4g.47gb + MPS 60%)"
+    model_id: flamo-planner-32b-awq
+    upstream_model_id: flamo-planner-32b-awq
+    hf_repo: Qwen/Qwen2.5-32B-Instruct-AWQ
+    role: planner
+    sla_tier: standard
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-h100nvl-4x
+    weight_dtype: awq_int4
+    require_native_quant: false
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: economy
+    priority: 10
+    slices:
+      - slice_id: h100nvl-gpu2-mig4g-planner32b
+        node_id: brev-h100nvl-4x-01
+        hypervisor_ref_id: planner_32b_awq
+        endpoint: "http://100.64.11.3:8001"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 46.79
+        max_context_tokens: 32768
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_mig
+          gpu_indices: [2]
+          numa_node: 1
+          mig_profile: "4g.47gb"
+          mig_slice_id: slice_4g
+      - slice_id: h100nvl-gpu3-mps60-router32b
+        node_id: brev-h100nvl-4x-01
+        hypervisor_ref_id: router_32b_awq
+        endpoint: "http://100.64.11.3:8003"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 56.0
+        max_context_tokens: 32768
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_mps
+          gpu_indices: [3]
+          numa_node: 1
+          mps_active_thread_pct: 60.0
+          mps_pinned_mem_limit_gib: 56.0
+
+  - pool_id: pool-h100nvl-guard-8b
+    display_name: "Flamo Policy Guard 8B BF16 (H100 NVL GPU 3 MPS 40% SM)"
+    model_id: flamo-guard-8b-bf16
+    upstream_model_id: flamo-guard-8b-bf16
+    hf_repo: meta-llama/Llama-3.1-8B-Instruct
+    role: guardrail
+    sla_tier: batch
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-h100nvl-4x
+    weight_dtype: bf16
+    require_native_quant: true
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: economy
+    priority: 10
+    slices:
+      - slice_id: h100nvl-gpu3-mps40-guard8b
+        node_id: brev-h100nvl-4x-01
+        hypervisor_ref_id: guard_8b_bf16
+        endpoint: "http://100.64.11.3:8004"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 36.98
+        max_context_tokens: 32768
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_mps
+          gpu_indices: [3]
+          numa_node: 1
+          mps_active_thread_pct: 40.0
+          mps_pinned_mem_limit_gib: 36.98
+
+models:
+  - model_id: flamo-deepseek-engram-750b
+    display_name: "Flamo DeepSeek-Engram 750B"
+    aliases: ["flagship-750b"]
+    capabilities: [chat, reasoning, coding, tools]
+    default_sla_tier: realtime
+    pool_ids: [pool-b300-deepseek-750b]
+    api_protocols: [openai_chat, anthropic_messages]
+
+  - model_id: flamo-agent-120b
+    display_name: "Flamo Agent 120B Tiered"
+    aliases: ["agent-120b"]
+    capabilities: [chat, reasoning, tools]
+    default_sla_tier: standard
+    pool_ids: [pool-b300-agent-120b, pool-h100nvl-agent-123b]
+    api_protocols: [openai_chat, anthropic_messages]
+
+  - model_id: flamo-coder-specialist
+    display_name: "Flamo Coder Specialist Tiered"
+    aliases: ["coder"]
+    capabilities: [chat, coding]
+    default_sla_tier: standard
+    pool_ids: [pool-b300-coder-72b, pool-h100nvl-coder-14b]
+    api_protocols: [openai_chat, anthropic_messages]
+
+  - model_id: flamo-vision-32b-fp8
+    display_name: "Flamo Vision 32B FP8"
+    aliases: ["vision-32b"]
+    capabilities: [chat, vision]
+    default_sla_tier: batch
+    pool_ids: [pool-b300-vision-32b]
+    api_protocols: [openai_chat]
+
+  - model_id: flamo-planner-32b-awq
+    display_name: "Flamo Planner/Router 32B AWQ"
+    aliases: ["planner-32b", "router-32b"]
+    capabilities: [chat, tools]
+    default_sla_tier: standard
+    pool_ids: [pool-h100nvl-planner-32b]
+    api_protocols: [openai_chat]
+
+  - model_id: flamo-guard-8b-bf16
+    display_name: "Flamo Policy Guard 8B"
+    aliases: ["guard-8b"]
+    capabilities: [guardrail]
+    default_sla_tier: batch
+    pool_ids: [pool-h100nvl-guard-8b]
+    api_protocols: [openai_chat]

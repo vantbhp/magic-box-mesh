@@ -1,0 +1,46 @@
+magic-box-mesh
+Copyright 2026 Flamo / magic-box-mesh Contributors
+
+This product is an original, clean-room implementation licensed under the
+Apache License, Version 2.0 (the "License").
+
+Trademark & Independence Notice:
+- NVIDIA, the NVIDIA logo, CUDA, Hopper, Blackwell, NVLink, NVSwitch, Nsight,
+  NCCL, TensorRT, Brev, and NVIDIA Dynamo are trademarks and/or registered
+  trademarks of NVIDIA Corporation in the U.S. and other countries.
+- AMD, the AMD Arrow logo, Instinct, ROCm, CDNA, Infinity Fabric, and RCCL are
+  trademarks of Advanced Micro Devices, Inc.
+- Amazon Web Services, AWS, AWS Trainium, AWS Neuron, NeuronCore, NeuronLink,
+  Elastic Fabric Adapter (EFA), and Amazon Bedrock are trademarks of
+  Amazon.com, Inc. or its affiliates.
+- Google, Google Cloud, Cloud TPU, and JAX are trademarks of Google LLC.
+- Tailscale, Tailnet, and MagicDNS are trademarks of Tailscale Inc.
+- WireGuard is a registered trademark of Jason A. Donenfeld.
+- Docker and the Docker logo are trademarks or registered trademarks of Docker,
+  Inc. in the United States and/or other countries.
+- Kubernetes, Envoy, and Prometheus are registered trademarks of The Linux
+  Foundation / Cloud Native Computing Foundation (CNCF), referenced solely to
+  describe interoperability and this project's zero-K8s architecture.
+- VMware is a registered trademark of Broadcom Inc. / VMware LLC, referenced
+  solely as a descriptive architectural analogy for GPU virtualization.
+- OpenAI and Anthropic are trademarks of their respective owners, referenced
+  solely to identify public HTTP inference API wire compatibility.
+- vLLM, SGLang, llm-d, and AIBrix are open-source projects of their respective
+  contributors, cited strictly for interoperability and architectural comparison.
+
+Other product, accelerator, and model names used in this repository are for
+identification purposes only and may be trademarks of their respective owners.
+
+Disclaimer:
+magic-box-mesh is an independent open-source project maintained by the Flamo /
+magic-box-mesh contributors and is not affiliated with, endorsed by, sponsored
+by, or certified by NVIDIA Corporation, Advanced Micro Devices, Inc.,
+Amazon.com, Inc. / AWS, Google LLC, Tailscale Inc., Docker, Inc., The Linux
+Foundation / CNCF, or Broadcom Inc. / VMware LLC.
+
+Clean-Room Provenance Declaration:
+This repository contains zero forked or copied source code from llm-d,
+kubernetes-sigs/gateway-api-inference-extension, ai-dynamo/dynamo,
+vllm-project/aibrix, or vllm-project/vllm-neuron. All routing, circuit-breaking,
+telemetry scraping, topology planning, and deployment emission code is written
+clean-room in pure Go (CGO_ENABLED=0).

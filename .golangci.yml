@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+version: "2"
+
+run:
+  timeout: 5m
+  relative-path-mode: cfg
+  tests: true
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - contextcheck
+    - errorlint
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - revive
+    - unconvert
+  settings:
+    govet:
+      enable:
+        - atomics
+        - nilness
+        - printf
+        - shadow
+        - unusedwrite
+    gosec:
+      excludes:
+        # CLI intentionally reads operator-supplied --config paths after validation.
+        - G304
+    misspell:
+      locale: US
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: error-return
+        - name: error-strings
+        - name: error-naming
+        - name: increment-decrement
+        - name: var-declaration
+        - name: range
+        - name: receiver-naming
+        - name: time-naming
+        - name: unreachable-code
+  exclusions:
+    generated: lax
+    warn-unused: false
+    presets:
+      - comments
+      - std-error-handling
+      - common-false-positives
+    rules:
+      # Allow loopback test servers and test fixtures without gosec false positives.
+      - path: _test\.go
+        linters:
+          - gosec
+      # Allow intentional err shadowing inside compact if err := ... blocks.
+      - linters:
+          - govet
+        text: 'shadow: declaration of "err" shadows declaration'
+
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    generated: lax
