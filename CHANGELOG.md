@@ -2,6 +2,12 @@
 
 All notable changes to **`magic-box-mesh`** are documented in this file.
 
+## [Unreleased] - v0.1.3 Backlog
+
+### Planned (Non-Blocking Polish from `v0.1.2-gate2` Silicon Run)
+- **`ObserveTelemetry` wall-clock `last_transition_at` (`internal/breaker/fsm.go`):** Use `m.now()` instead of `sample.ObservedAt` (timestamp of the last successful scrape) when tripping `OPEN` on `scrape_and_stream_stall`, so `last_transition_at` matches the exact wall-clock trip time.
+- **Local `in_flight` burst accounting for `queue_hard_cap` (`internal/router`):** Factor local mesh `in_flight` requests directly into `queue_hard_cap` admission gating alongside `scraped_waiting` so simultaneous first-wave bursts arriving before the first `500ms` Prometheus scrape are shed immediately via HTTP `429` rather than queueing into `22`-slot hybrid Mamba engines (logged from `66` initial-burst aborts in Phase 2B of [chaos_test_report_v012.md](benchmarks/h100nvl_chaos/chaos_test_report_v012.md)).
+
 ## [v0.1.2-gate2] - 2027-01-01
 
 ### Added

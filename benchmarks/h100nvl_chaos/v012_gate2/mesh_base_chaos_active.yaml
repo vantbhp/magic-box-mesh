@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+# Base MeshConfig for v0.1.2-gate2 Active Chaos Phases (1A, 1B, 2B, 3A, 3B, 4A, 4B)
+# Populated via --node-fragment from unmodified cuda-box v0.1.2-gate2.
+# expose_debug_headers=true is opted in strictly so chaos_loadgen.py can verify X-MagicBox-Slice routing.
+apiVersion: magic-box-mesh/v1
+kind: MeshConfig
+metadata:
+  name: h100nvl-v012-chaos-active
+  cluster_id: brev-2x-h100nvl-v012
+  environment: staging
+  owner: cuda-magic-box
+  revision: v0.1.2-gate2
+network:
+  mode: loopback_mock
+  listen_data_plane: 127.0.0.1:8080
+  listen_admin: 127.0.0.1:9090
+  require_private_bind: true
+  expose_debug_headers: true
+  allowed_cidrs:
+    - 127.0.0.0/8
+    - ::1/128
+  ssh:
+    default_user: nvidia
+    port: 22
+    identity_file_env: MESH_SSH_KEY_PATH
+  auth: {}
+routing:
+  algorithm: composite_kv_queue_cost
+  trust_internal_routing_headers: false
+  weights:
+    w_cache: 0.35
+    w_queue: 0.45
+    w_cost: 0.10
+    w_latency: 0.10
+  sla_tier_weight_overrides:
+    realtime:
+      w_cache: 0.35
+      w_queue: 0.45
+      w_cost: 0.05
+      w_latency: 0.15
+    standard:
+      w_cache: 0.35
+      w_queue: 0.45
+      w_cost: 0.10
+      w_latency: 0.10
+    batch:
+      w_cache: 0.15
+      w_queue: 0.40
+      w_cost: 0.40
+      w_latency: 0.05
+  normalization:
+    prefix_block_bytes: 128
+    prefix_max_blocks: 256
+    prefix_min_blocks: 1
+    prefix_cache_capacity: 65536
+    prefix_cache_ttl_sec: 300
+    max_queue_ref: 16
+    queue_soft_cap: 12
+    queue_hard_cap: 18
+    latency_ref_ttft_ms: 500
+    latency_ref_tbt_ms: 30
+    kv_soft_cap: 0.80
+    kv_hard_cap: 0.92
+    fail_fast_on_all_saturated: true
+    epsilon_tie_band: 0.02
+    cost_tier_scores:
+      spot_burst: 0.15
+      economy: 0.35
+      workhorse: 0.65
+      flagship: 1.00
+  sticky_session_header: X-MagicBox-Session-ID
+  vendor_pin_header: X-MagicBox-Vendor
+  allow_cross_vendor_l7_fallback: false
+  max_request_body_bytes: 33554432
+  max_pre_first_byte_retries: 0
+  upstream_connect_timeout_ms: 2000
+  upstream_response_header_timeout_ms: 30000
+  downstream_write_timeout_ms: 15000
+  shutdown_drain_timeout_ms: 15000
+telemetry:
+  enabled: true
+  scrape_interval_ms: 500
+  scrape_timeout_ms: 300
+  stale_after_ms: 2000
+  concurrency_limit: 32
+  max_scrape_body_bytes: 4194304
+circuit_breaker:
+  enabled: true
+  ttft_timeout_ms: 30000
+  max_tbt_stall_ms: 5000
+  consecutive_stalls_to_trip: 3
+  window_zombie_count_to_trip: 3
+  consecutive_5xx_to_trip: 3
+  window_sec: 30
+  min_window_samples: 5
+  zombie_rate_threshold: 0.50
+  open_cooldown_ms: 15000
+  max_cooldown_ms: 60000
+  half_open_max_probes: 1
+  slow_burn_ttft_ratio: 4.0
+  slow_burn_min_samples: 5
+  slow_burn_trip_on_degraded: false
+  half_open_probe:
+    enabled: true
+    endpoint_path: /v1/chat/completions
+    prompt: ping
+    max_tokens: 4
+    probe_timeout_ms: 5000
+    success_threshold: 2
+  eject_scope: slice
+  no_healthy_backends_mode: fail_closed
+canary:
+  enabled: false
+  header_override: X-MagicBox-Canary
+  max_concurrent_shadow: 16
+  experiments: []
+fabric_domains: []
+nodes: []
+pools: []
+models: []

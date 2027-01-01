@@ -11,6 +11,7 @@ ARTIFACTS_DIR="$(cd "${ARTIFACTS_DIR}" && pwd)"
 
 MAGIC_BOX_MESH_DIR="${MAGIC_BOX_MESH_DIR:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 MESH_CFG="${SCRIPT_DIR}/mesh_runtime.yaml"
+NODE_FRAGMENT=""
 STOP_ONLY="false"
 ALLOW_MISSING_KV_FOR_GENERIC="${ALLOW_MISSING_KV_FOR_GENERIC:-0}"
 SGLANG_SCRAPE_INTERVAL_MS="${SGLANG_SCRAPE_INTERVAL_MS:-1000}"
@@ -23,6 +24,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mesh|-c)
       MESH_CFG="$2"
+      shift 2
+      ;;
+    --node-fragment)
+      NODE_FRAGMENT="$2"
       shift 2
       ;;
     --artifacts-dir)
@@ -147,13 +152,22 @@ stop_all_services
 # Raise RLIMIT_NOFILE so MESH-DOC-05 passes cleanly and SSE concurrency has headroom.
 ulimit -n 65536 2>/dev/null || ulimit -n 16384 2>/dev/null || true
 
-echo "[INFO] Running magic-box-mesh validate --strict on ${MESH_CFG}..."
-"${MESH_BIN}" validate --mesh "${MESH_CFG}" --strict --json > "${ARTIFACTS_DIR}/mesh_validate.json"
+FRAGMENT_ARGS=()
+if [[ -n "${NODE_FRAGMENT}" ]]; then
+  if [[ ! -f "${NODE_FRAGMENT}" ]]; then
+    echo "[ERROR] Node fragment not found: ${NODE_FRAGMENT}" >&2
+    exit 1
+  fi
+  FRAGMENT_ARGS=(--node-fragment "${NODE_FRAGMENT}")
+fi
+
+echo "[INFO] Running magic-box-mesh validate --strict on ${MESH_CFG} ${FRAGMENT_ARGS[*]:-}..."
+"${MESH_BIN}" validate --mesh "${MESH_CFG}" "${FRAGMENT_ARGS[@]}" --strict --json > "${ARTIFACTS_DIR}/mesh_validate.json"
 echo "[OK] validate --strict passed (saved to ${ARTIFACTS_DIR}/mesh_validate.json)"
 
-echo "[INFO] Running magic-box-mesh doctor --strict --json on ${MESH_CFG}..."
+echo "[INFO] Running magic-box-mesh doctor --strict --json on ${MESH_CFG} ${FRAGMENT_ARGS[*]:-}..."
 set +e
-"${MESH_BIN}" doctor --mesh "${MESH_CFG}" --strict --json > "${ARTIFACTS_DIR}/mesh_doctor.json"
+"${MESH_BIN}" doctor --mesh "${MESH_CFG}" "${FRAGMENT_ARGS[@]}" --strict --json > "${ARTIFACTS_DIR}/mesh_doctor.json"
 DOCTOR_EXIT=$?
 set -e
 if [[ "${DOCTOR_EXIT}" -ne 0 ]]; then
@@ -168,6 +182,7 @@ MESH_LOG="${ARTIFACTS_DIR}/mesh.log"
 echo "[INFO] Starting magic-box-mesh serve (data=127.0.0.1:8080, admin=127.0.0.1:9090)..."
 nohup "${MESH_BIN}" serve \
   --mesh "${MESH_CFG}" \
+  "${FRAGMENT_ARGS[@]}" \
   --listen 127.0.0.1:8080 \
   --admin-listen 127.0.0.1:9090 \
   --log-format json \
