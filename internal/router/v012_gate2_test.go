@@ -197,7 +197,7 @@ func TestGate2_G1QueueHardCapSoftCapAndDistinctHTTP429(t *testing.T) {
 		adminSrv := httptest.NewServer(rt.AdminHandler())
 		defer adminSrv.Close()
 
-		postReq := func(model string) (*http.Response, string) {
+		postReq := func(model string) (int, http.Header, string) {
 			t.Helper()
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, dataSrv.URL+"/v1/chat/completions",
 				strings.NewReader(fmt.Sprintf(`{"model":%q,"stream":false,"messages":[{"role":"user","content":"hi"}]}`, model)))
@@ -208,15 +208,15 @@ func TestGate2_G1QueueHardCapSoftCapAndDistinctHTTP429(t *testing.T) {
 			}
 			raw, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			return resp, string(raw)
+			return resp.StatusCode, resp.Header.Clone(), string(raw)
 		}
 
 		// 1. Queue hard-cap saturation -> HTTP 429 + Retry-After: 1 + rate_limit_error / slice_overloaded.
-		resp1, body1 := postReq("qwen4-35b")
-		if resp1.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("queue hard-cap status = %d, want 429 (body=%s)", resp1.StatusCode, body1)
+		status1, hdr1, body1 := postReq("qwen4-35b")
+		if status1 != http.StatusTooManyRequests {
+			t.Fatalf("queue hard-cap status = %d, want 429 (body=%s)", status1, body1)
 		}
-		if ra := resp1.Header.Get("Retry-After"); ra != "1" {
+		if ra := hdr1.Get("Retry-After"); ra != "1" {
 			t.Fatalf("429 Retry-After = %q, want 1", ra)
 		}
 		var errPayload struct {
@@ -237,18 +237,18 @@ func TestGate2_G1QueueHardCapSoftCapAndDistinctHTTP429(t *testing.T) {
 		ms.snaps["sl-qwen"] = telemetry.SliceMetricsSnapshot{
 			SliceID: "sl-qwen", ScrapedRunning: 1, ScrapedWaiting: 0, KVUsage: 0.95, HasKVUsage: true, Fresh: true, ScrapeOK: true,
 		}
-		resp2, body2 := postReq("qwen4-35b")
-		if resp2.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("kv hard-cap status = %d, want 429 (body=%s)", resp2.StatusCode, body2)
+		status2, _, body2 := postReq("qwen4-35b")
+		if status2 != http.StatusTooManyRequests {
+			t.Fatalf("kv hard-cap status = %d, want 429 (body=%s)", status2, body2)
 		}
 
 		// 3. Breaker OPEN on sl-qwen (even though KV=0.95) -> MUST return HTTP 503, NOT 429!
 		if err := brk.ForceOpen("sl-qwen", "zombie_trip"); err != nil {
 			t.Fatalf("ForceOpen: %v", err)
 		}
-		resp3, body3 := postReq("qwen4-35b")
-		if resp3.StatusCode != http.StatusServiceUnavailable {
-			t.Fatalf("OPEN breaker status = %d, want 503 (body=%s)", resp3.StatusCode, body3)
+		status3, _, body3 := postReq("qwen4-35b")
+		if status3 != http.StatusServiceUnavailable {
+			t.Fatalf("OPEN breaker status = %d, want 503 (body=%s)", status3, body3)
 		}
 
 		// 4. Verify Prometheus exposes magic_box_mesh_rejected_429_total == 2 and 503 == 1.

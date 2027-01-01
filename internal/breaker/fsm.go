@@ -617,13 +617,8 @@ func (m *FSMManager) updateSlowBurnLocked(s *sliceBreaker, ttftMs float64) bool 
 		return false
 	}
 
-	breached := false
-	if m.slowBurnTTFTMs > 0 && s.ewmaTTFTMs >= m.slowBurnTTFTMs {
-		breached = true
-	}
-	if m.slowBurnTTFTRatio > 0 && s.baselineTTFTMs > 0 && (s.ewmaTTFTMs/s.baselineTTFTMs) >= m.slowBurnTTFTRatio {
-		breached = true
-	}
+	breached := (m.slowBurnTTFTMs > 0 && s.ewmaTTFTMs >= m.slowBurnTTFTMs) ||
+		(m.slowBurnTTFTRatio > 0 && s.baselineTTFTMs > 0 && (s.ewmaTTFTMs/s.baselineTTFTMs) >= m.slowBurnTTFTRatio)
 	s.degraded = breached
 	return breached
 }
