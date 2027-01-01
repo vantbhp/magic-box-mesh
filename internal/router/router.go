@@ -40,6 +40,7 @@ type proxyStatsCounters struct {
 	postFirstByteAborts atomic.Int64
 	clientCancellations atomic.Int64
 	rejected503         atomic.Int64
+	rejected429         atomic.Int64
 	rejected413         atomic.Int64
 }
 
@@ -78,8 +79,9 @@ type canarySyncer interface {
 }
 
 type meshRouter struct {
-	snap       atomic.Pointer[routingSnapshot]
-	configPath string
+	snap          atomic.Pointer[routingSnapshot]
+	configPath    string
+	nodeFragments []string
 
 	metrics    telemetry.MetricsStore
 	breakers   breaker.BreakerController
@@ -111,7 +113,10 @@ type meshRouter struct {
 	adminMux *http.ServeMux
 
 	lifeMu    sync.Mutex
+	started   bool
 	closed    bool
+	bgCancel  context.CancelFunc
+	bgWG      sync.WaitGroup
 	closeOnce sync.Once
 }
 
@@ -193,18 +198,23 @@ func NewRouter(deps Dependencies) (Router, error) {
 	}
 
 	initSnap := buildRoutingSnapshot(cfg)
+	var fragCopy []string
+	if len(deps.NodeFragments) > 0 {
+		fragCopy = slices.Clone(deps.NodeFragments)
+	}
 	rt := &meshRouter{
-		configPath:  strings.TrimSpace(deps.ConfigPath),
-		metrics:     deps.Metrics,
-		breakers:    deps.Breakers,
-		canaries:    deps.Canaries,
-		prefix:      prefixIdx,
-		transport:   tr,
-		httpClient:  &http.Client{Transport: tr, CheckRedirect: blockUpstreamRedirects},
-		clock:       clock,
-		randIntN:    randIntN,
-		envLookup:   envLookup,
-		admissionMu: make(map[string]*sync.Mutex, len(initSnap.modelCandidates)),
+		configPath:    strings.TrimSpace(deps.ConfigPath),
+		nodeFragments: fragCopy,
+		metrics:       deps.Metrics,
+		breakers:      deps.Breakers,
+		canaries:      deps.Canaries,
+		prefix:        prefixIdx,
+		transport:     tr,
+		httpClient:    &http.Client{Transport: tr, CheckRedirect: blockUpstreamRedirects},
+		clock:         clock,
+		randIntN:      randIntN,
+		envLookup:     envLookup,
+		admissionMu:   make(map[string]*sync.Mutex, len(initSnap.modelCandidates)),
 	}
 	for modelID := range initSnap.modelCandidates {
 		rt.admissionMu[modelID] = &sync.Mutex{}
@@ -440,7 +450,9 @@ func (rt *meshRouter) handleModels(w http.ResponseWriter, r *http.Request) {
 	if opState == OpStateLoading || opState == OpStateDraining || opState == OpStateEmpty {
 		rt.stats.rejected503.Add(1)
 		w.Header().Set("Retry-After", "2")
-		w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+		if snap.exposeDebugHeaders() {
+			w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+		}
 		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "mesh_not_ready",
 			"mesh router is not ready to serve requests")
 		return
@@ -457,7 +469,9 @@ func (rt *meshRouter) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, rt.buildModelObject(snap, m))
 	}
-	w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+	if snap.exposeDebugHeaders() {
+		w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+	}
 	writeJSONResponse(w, http.StatusOK, map[string]any{
 		"object": "list",
 		"data":   items,
@@ -473,7 +487,9 @@ func (rt *meshRouter) handleModelByID(w http.ResponseWriter, r *http.Request) {
 	if opState == OpStateLoading || opState == OpStateDraining || opState == OpStateEmpty {
 		rt.stats.rejected503.Add(1)
 		w.Header().Set("Retry-After", "2")
-		w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+		if snap.exposeDebugHeaders() {
+			w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+		}
 		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "mesh_not_ready",
 			"mesh router is not ready to serve requests")
 		return
@@ -491,7 +507,9 @@ func (rt *meshRouter) handleModelByID(w http.ResponseWriter, r *http.Request) {
 	if !exists {
 		m = planner.ModelConfig{ModelID: logicalID}
 	}
-	w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+	if snap.exposeDebugHeaders() {
+		w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+	}
 	writeJSONResponse(w, http.StatusOK, rt.buildModelObject(snap, m))
 }
 
@@ -587,13 +605,84 @@ func (rt *meshRouter) operationalStateWithSnap(snap *routingSnapshot) Operationa
 
 func (rt *meshRouter) Start(ctx context.Context) {
 	rt.lifeMu.Lock()
-	closed := rt.closed
-	rt.lifeMu.Unlock()
-	if closed {
+	if rt.closed || rt.started {
+		rt.lifeMu.Unlock()
 		return
 	}
+	rt.started = true
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	rt.bgCancel = bgCancel
+	launchHealthBridge := rt.metrics != nil && rt.breakers != nil
+	if launchHealthBridge {
+		rt.bgWG.Add(1)
+	}
+	rt.lifeMu.Unlock()
+
 	if rt.prefix != nil {
-		rt.prefix.Start(ctx)
+		rt.prefix.Start(bgCtx)
+	}
+	if launchHealthBridge {
+		go rt.telemetryHealthBridgeLoop(bgCtx)
+	}
+}
+
+func (rt *meshRouter) telemetryHealthBridgeLoop(ctx context.Context) {
+	defer rt.bgWG.Done()
+
+	interval := 250 * time.Millisecond
+	if snap := rt.snap.Load(); snap != nil && snap.cfg.Telemetry.ScrapeIntervalMs > 0 {
+		d := time.Duration(snap.cfg.Telemetry.ScrapeIntervalMs) * time.Millisecond
+		if d < 50*time.Millisecond {
+			d = 50 * time.Millisecond
+		}
+		if d > 1*time.Second {
+			d = 1 * time.Second
+		}
+		interval = d
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rt.forwardTelemetryHealthToBreakers()
+		}
+	}
+}
+
+func (rt *meshRouter) forwardTelemetryHealthToBreakers() {
+	if rt.metrics == nil || rt.breakers == nil {
+		return
+	}
+	curSnap := rt.snap.Load()
+	if curSnap == nil {
+		return
+	}
+	telemetryEnabled := curSnap.cfg.Telemetry.Enabled == nil || *curSnap.cfg.Telemetry.Enabled
+	if !telemetryEnabled {
+		return
+	}
+
+	all := rt.metrics.SnapshotAll()
+	for sid, mSnap := range all {
+		adapter := curSnap.sliceAdapters[sid]
+		if adapter == "" || adapter == planner.AdapterPassiveOnly {
+			continue
+		}
+		if mSnap.ScrapeSeq == 0 {
+			continue
+		}
+		rt.breakers.ObserveTelemetry(sid, breaker.TelemetrySample{
+			ScrapeOK:       mSnap.ScrapeOK,
+			KVUsage:        mSnap.KVUsage,
+			ActiveInFlight: rt.metrics.LocalInFlight(sid),
+			ScrapeSeq:      mSnap.ScrapeSeq,
+			ObservedAt:     mSnap.ObservedAt,
+		})
 	}
 }
 
@@ -605,6 +694,7 @@ func (rt *meshRouter) Stats() ProxyStats {
 		PostFirstByteAborts: rt.stats.postFirstByteAborts.Load(),
 		ClientCancellations: rt.stats.clientCancellations.Load(),
 		Rejected503:         rt.stats.rejected503.Load(),
+		Rejected429:         rt.stats.rejected429.Load(),
 		Rejected413:         rt.stats.rejected413.Load(),
 	}
 }
@@ -614,9 +704,14 @@ func (rt *meshRouter) Close() error {
 	rt.closeOnce.Do(func() {
 		rt.lifeMu.Lock()
 		rt.closed = true
+		cancel := rt.bgCancel
 		rt.lifeMu.Unlock()
 
 		rt.draining.Store(true)
+		if cancel != nil {
+			cancel()
+		}
+		rt.bgWG.Wait()
 		if rt.prefix != nil {
 			closeErr = rt.prefix.Close()
 		}
@@ -754,6 +849,14 @@ func (snap *routingSnapshot) allowCrossVendorL7Fallback() bool {
 	return *snap.cfg.Routing.AllowCrossVendorL7Fallback
 }
 
+func (snap *routingSnapshot) exposeDebugHeaders() bool {
+	return snap != nil && snap.cfg != nil && snap.cfg.Network.ExposeDebugHeaders
+}
+
+func (snap *routingSnapshot) trustInternalRoutingHeaders() bool {
+	return snap != nil && snap.cfg != nil && snap.cfg.Routing.TrustInternalRoutingHeaders
+}
+
 func (snap *routingSnapshot) ttftTimeout() time.Duration {
 	if snap.cfg.CircuitBreaker.TTFTTimeoutMs > 0 {
 		return time.Duration(snap.cfg.CircuitBreaker.TTFTTimeoutMs) * time.Millisecond
@@ -766,6 +869,26 @@ func (snap *routingSnapshot) tbtTimeout() time.Duration {
 		return time.Duration(snap.cfg.CircuitBreaker.MaxTBTStallMs) * time.Millisecond
 	}
 	return time.Duration(defaultTBTTimeoutMs) * time.Millisecond
+}
+
+func (snap *routingSnapshot) effectiveTTFTTimeout(cand Candidate) time.Duration {
+	if cand.Slice.TTFTTimeoutMs > 0 {
+		return time.Duration(cand.Slice.TTFTTimeoutMs) * time.Millisecond
+	}
+	if cand.Pool.TTFTTimeoutMs > 0 {
+		return time.Duration(cand.Pool.TTFTTimeoutMs) * time.Millisecond
+	}
+	return snap.ttftTimeout()
+}
+
+func (snap *routingSnapshot) effectiveTBTTimeout(cand Candidate) time.Duration {
+	if cand.Slice.MaxTBTStallMs > 0 {
+		return time.Duration(cand.Slice.MaxTBTStallMs) * time.Millisecond
+	}
+	if cand.Pool.MaxTBTStallMs > 0 {
+		return time.Duration(cand.Pool.MaxTBTStallMs) * time.Millisecond
+	}
+	return snap.tbtTimeout()
 }
 
 func (snap *routingSnapshot) downstreamWriteTimeout() time.Duration {

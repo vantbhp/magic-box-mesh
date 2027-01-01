@@ -19,6 +19,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		"mesh":              {kind: flagKindValue},
 		"config":            {kind: flagKindValue},
 		"c":                 {kind: flagKindValue},
+		"node-fragment":     {kind: flagKindValue},
 		"mock-env":          {kind: flagKindOptionalValue, defaultValue: string(doctor.MockMixed3VendorHealthy)},
 		"allow-public-bind": {kind: flagKindBool},
 		"probe-timeout":     {kind: flagKindValue},
@@ -37,6 +38,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var meshFlag, configFlag, shortConfigFlag string
+	var nodeFragments stringSliceFlag
 	var mockEnvFlag string
 	var allowPublicBind, strict, jsonOut bool
 	var probeTimeout time.Duration
@@ -44,6 +46,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.StringVar(&meshFlag, "mesh", "", "optional path to mesh.yaml")
 	fs.StringVar(&configFlag, "config", "", "alias for --mesh")
 	fs.StringVar(&shortConfigFlag, "c", "", "short alias for --mesh")
+	fs.Var(&nodeFragments, "node-fragment", "repeatable path to magic-box-node/v1 node fragment YAML")
 	fs.StringVar(&mockEnvFlag, "mock-env", "", "offline deterministic mock profile (bare --mock-env defaults to mixed_3vendor_healthy)")
 	fs.BoolVar(&allowPublicBind, "allow-public-bind", false, "CLI half of public bind double-lock")
 	fs.DurationVar(&probeTimeout, "probe-timeout", 3*time.Second, "per-slice HTTP probe timeout")
@@ -73,8 +76,11 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 
 	var cfg *planner.MeshConfig
+	if len(nodeFragments) > 0 && meshPath == "" {
+		return emitCLIError("doctor", "", strict, jsonOut, "CLI-ARGS", "--node-fragment requires a base --mesh <mesh.yaml> path", "Pass --mesh <mesh.yaml> together with --node-fragment", stdout, stderr)
+	}
 	if meshPath != "" {
-		loaded, loadErr := planner.LoadConfig(meshPath)
+		loaded, loadErr := planner.LoadConfigWithFragments(meshPath, nodeFragments)
 		if loadErr != nil {
 			return emitCLIError("doctor", "", strict, jsonOut, "MESH-LOAD", loadErr.Error(), "Verify mesh.yaml path, UTF-8 YAML syntax, and magic-box-mesh/v1 schema fields", stdout, stderr)
 		}
@@ -143,11 +149,12 @@ func printDoctorText(w io.Writer, report *doctor.DoctorReport, env cliEnvelope) 
 
 func printDoctorUsage(w io.Writer) {
 	_, _ = io.WriteString(w, `Usage:
-  magic-box-mesh doctor [--mesh <mesh.yaml>] [--mock-env [profile]] [--allow-public-bind] [--probe-timeout 3s] [--strict] [--json]
-  magic-box-mesh doctor [<mesh.yaml>] [--mock-env [profile]] [--strict] [--json]
+  magic-box-mesh doctor [--mesh <mesh.yaml>] [--node-fragment <frag.yaml> ...] [--mock-env [profile]] [--allow-public-bind] [--probe-timeout 3s] [--strict] [--json]
+  magic-box-mesh doctor [<mesh.yaml>] [--node-fragment <frag.yaml> ...] [--mock-env [profile]] [--strict] [--json]
 
 Flags:
   --mesh, --config, -c <path>   Optional path to mesh.yaml configuration file
+  --node-fragment <path>        Repeatable magic-box-node/v1 fragment YAML to merge into mesh
   --mock-env [profile]          Offline deterministic mock profile (bare flag defaults to mixed_3vendor_healthy)
                                 Profiles: tailscale_healthy, tailscale_down, public_bind_violation,
                                           zombie_slice_degraded, mixed_3vendor_healthy

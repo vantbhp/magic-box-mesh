@@ -611,7 +611,7 @@ func (v *validatorCtx) checkGuard02KVTransferAndFabricCompat() {
 }
 
 type gpuModeState struct {
-	mode string // "exclusive", "mig", "mps"
+	mode string // "exclusive", "mig", "mps", "static_colocated"
 }
 
 type migInstanceState struct {
@@ -639,6 +639,7 @@ func (v *validatorCtx) checkGuard04HardwareSliceTopology() {
 	nvidiaMIGInstances := make(map[string]map[int]map[string]*migInstanceState)
 	nvidiaMPSMemSum := make(map[string]map[int]float64)
 	nvidiaMPSThreadSum := make(map[string]map[int]float64)
+	nvidiaColocatedHBM := make(map[string]map[int]float64)
 	amdState := make(map[string]map[int]*amdGPUState)
 	trnChipsUsed := make(map[string]int)
 	trnCoreOwner := make(map[string]map[int]string)
@@ -698,7 +699,7 @@ func (v *validatorCtx) checkGuard04HardwareSliceTopology() {
 
 			switch prof.Vendor {
 			case VendorNVIDIA:
-				v.validateNVIDIASlice(scope, sl, node, prof, nvidiaGPUMode, nvidiaExclusiveOwner, nvidiaMIGInstances, nvidiaMPSMemSum, nvidiaMPSThreadSum)
+				v.validateNVIDIASlice(scope, sl, node, prof, nvidiaGPUMode, nvidiaExclusiveOwner, nvidiaMIGInstances, nvidiaMPSMemSum, nvidiaMPSThreadSum, nvidiaColocatedHBM)
 			case VendorAMD:
 				v.validateAMDSlice(scope, sl, node, prof, amdState)
 			case VendorAWSNeuron:
@@ -779,6 +780,21 @@ func (v *validatorCtx) checkGuard04HardwareSliceTopology() {
 			}
 		}
 
+		if hbmMap, ok := nvidiaColocatedHBM[nid]; ok {
+			gpuIDs := make([]int, 0, len(hbmMap))
+			for g := range hbmMap {
+				gpuIDs = append(gpuIDs, g)
+			}
+			sort.Ints(gpuIDs)
+			for _, gpuIdx := range gpuIDs {
+				if hbmMap[gpuIdx] > node.HBMGiBPerDevice+0.05 {
+					v.add(GuardCode04, SeverityError, fmt.Sprintf("node:%s/gpu:%d", nid, gpuIdx),
+						fmt.Sprintf("NVIDIA static colocated cumulative HBM budget %.2f GiB exceeds GPU HBM %.2f GiB", hbmMap[gpuIdx], node.HBMGiBPerDevice),
+						"Reduce hbm_budget_gib across nvidia_static_colocated slices sharing this physical GPU")
+				}
+			}
+		}
+
 		if chips, ok := trnChipsUsed[nid]; ok && chips > node.DeviceCount {
 			v.add(GuardCode04, SeverityError, "node:"+nid,
 				fmt.Sprintf("Trainium chip allocation sum %d exceeds node device_count %d", chips, node.DeviceCount),
@@ -802,6 +818,7 @@ func (v *validatorCtx) validateNVIDIASlice(
 	migInstances map[string]map[int]map[string]*migInstanceState,
 	mpsMemSum map[string]map[int]float64,
 	mpsThreadSum map[string]map[int]float64,
+	colocatedHBM map[string]map[int]float64,
 ) {
 	hs := sl.HardwareSlice
 	if len(hs.GPUIndices) == 0 {
@@ -838,6 +855,9 @@ func (v *validatorCtx) validateNVIDIASlice(
 	if mpsThreadSum[node.NodeID] == nil {
 		mpsThreadSum[node.NodeID] = make(map[int]float64)
 	}
+	if colocatedHBM[node.NodeID] == nil {
+		colocatedHBM[node.NodeID] = make(map[int]float64)
+	}
 
 	var modeKey string
 	switch hs.Kind {
@@ -847,13 +867,15 @@ func (v *validatorCtx) validateNVIDIASlice(
 		modeKey = "mig"
 	case "nvidia_mps":
 		modeKey = "mps"
+	case "nvidia_static_colocated":
+		modeKey = "static_colocated"
 	}
 
 	for _, g := range hs.GPUIndices {
 		if existing, ok := gpuMode[node.NodeID][g]; ok && existing.mode != modeKey {
 			v.add(GuardCode04, SeverityError, scope,
 				fmt.Sprintf("GPU %d on node %q mixes incompatible modes (%q vs %q)", g, node.NodeID, existing.mode, modeKey),
-				"Keep exclusive, MIG/MPS-on-MIG, and full-GPU MPS on disjoint physical GPUs")
+				"Keep exclusive, MIG/MPS-on-MIG, full-GPU MPS, and static_colocated on disjoint physical GPUs")
 		} else {
 			gpuMode[node.NodeID][g] = gpuModeState{mode: modeKey}
 		}
@@ -998,6 +1020,31 @@ func (v *validatorCtx) validateNVIDIASlice(
 		gpuIdx := hs.GPUIndices[0]
 		mpsMemSum[node.NodeID][gpuIdx] += hs.MPSPinnedMemLimitGiB
 		mpsThreadSum[node.NodeID][gpuIdx] += hs.MPSActiveThreadPct
+
+	case "nvidia_static_colocated":
+		expectedGPUs := sl.Parallelism.TP * sl.Parallelism.PP * sl.Parallelism.DP
+		if len(hs.GPUIndices) != expectedGPUs {
+			v.add(GuardCode04, SeverityError, scope,
+				fmt.Sprintf("nvidia_static_colocated len(gpu_indices)=%d must equal tp*pp*dp (%d*%d*%d=%d)",
+					len(hs.GPUIndices), sl.Parallelism.TP, sl.Parallelism.PP, sl.Parallelism.DP, expectedGPUs),
+				"Align gpu_indices count with tp * pp * dp")
+		}
+		if sl.Parallelism.EP > len(hs.GPUIndices) {
+			v.add(GuardCode04, SeverityError, scope,
+				fmt.Sprintf("ep (%d) exceeds assigned GPU count %d", sl.Parallelism.EP, len(hs.GPUIndices)),
+				"Ensure ep <= len(gpu_indices)")
+		}
+		if len(prof.NVLinkBridgePairs) > 0 && sl.Parallelism.TP == 2 {
+			if len(hs.GPUIndices) != 2 || !isValidBridgePair(hs.GPUIndices[0], hs.GPUIndices[1], prof.NVLinkBridgePairs) {
+				v.add(GuardCode04, SeverityError, scope,
+					fmt.Sprintf("%s tp=2 colocated slice must use a bridged NVLink pair %v, got %v", prof.SKU, prof.NVLinkBridgePairs, hs.GPUIndices),
+					"Assign an adjacent NVLink bridge pair (0,1), (2,3), (4,5), or (6,7)")
+			}
+		}
+		perGPUHBM := sl.HBMBudgetGiB / float64(len(hs.GPUIndices))
+		for _, g := range hs.GPUIndices {
+			colocatedHBM[node.NodeID][g] += perGPUHBM
+		}
 	}
 }
 
@@ -1309,6 +1356,10 @@ func (v *validatorCtx) checkQuantOnProfile(scope string, p PoolConfig, prof Hard
 			v.add(GuardCode05, SeverityError, scope,
 				fmt.Sprintf("weight_dtype nvfp4 requires Blackwell silicon (B200_SXM/B300_SXM), not %s", prof.SKU),
 				"Switch to fp8_e4m3/bf16 or move pool to B200_SXM/B300_SXM")
+		} else if prof.Arch == "sm_90a" {
+			v.add(GuardCode05, SeverityInfo, scope,
+				fmt.Sprintf("nvfp4 software-emulated Marlin/Humming compatibility active on Hopper %s (sm_90a)", prof.SKU),
+				"Keep require_native_quant: false for Hopper Marlin/Humming 4-bit inference, or schedule on Blackwell (B200_SXM/B300_SXM) for native FP4 tensor cores")
 		} else {
 			v.add(GuardCode05, SeverityWarn, scope,
 				fmt.Sprintf("DEGRADED_COMPUTE: nvfp4 requires software dequantization on %s", prof.SKU),
@@ -1327,6 +1378,10 @@ func (v *validatorCtx) checkQuantOnProfile(scope string, p PoolConfig, prof Hard
 			v.add(GuardCode05, SeverityInfo, scope,
 				fmt.Sprintf("mxfp4 uses surgical fused NKI software dequantization on %s (hardware_mx_matmul=false)", prof.SKU),
 				"Keep patch_mode: surgical with require_native_quant: false, or switch to fp8_e4m3")
+		} else if prof.Arch == "sm_90a" {
+			v.add(GuardCode05, SeverityInfo, scope,
+				fmt.Sprintf("mxfp4 software-emulated Marlin/Humming compatibility active on Hopper %s (sm_90a)", prof.SKU),
+				"Keep require_native_quant: false for Hopper Marlin/Humming 4-bit inference, or schedule on native MXFP4 silicon (B200/B300/MI350X/MI355X/trn3)")
 		} else {
 			v.add(GuardCode05, SeverityWarn, scope,
 				fmt.Sprintf("DEGRADED_COMPUTE: mxfp4 requires software fallback on %s", prof.SKU),
@@ -1448,6 +1503,25 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 			fmt.Sprintf("max_queue_ref must be >= 1, got %d", n.MaxQueueRef),
 			"Set max_queue_ref >= 1 (recommended: 16)")
 	}
+	if n.QueueSoftCap < 0 || n.QueueHardCap < 0 {
+		v.add(GuardCode07, SeverityError, "routing.normalization.queue_caps",
+			fmt.Sprintf("queue caps must be >= 0 (got soft=%d hard=%d)", n.QueueSoftCap, n.QueueHardCap),
+			"Set non-negative queue_soft_cap and queue_hard_cap (0 disables)")
+	} else if n.QueueSoftCap > 0 && n.QueueHardCap > 0 && n.QueueSoftCap >= n.QueueHardCap {
+		v.add(GuardCode07, SeverityError, "routing.normalization.queue_caps",
+			fmt.Sprintf("invalid queue caps (soft=%d hard=%d): require queue_soft_cap < queue_hard_cap when both are > 0", n.QueueSoftCap, n.QueueHardCap),
+			"Set queue_soft_cap strictly lower than queue_hard_cap")
+	}
+	if isInvalidFloat(n.LatencyRefTTFTMs) || n.LatencyRefTTFTMs < 0 {
+		v.add(GuardCode07, SeverityError, "routing.normalization.latency_ref_ttft_ms",
+			fmt.Sprintf("latency_ref_ttft_ms must be finite and >= 0, got %v", n.LatencyRefTTFTMs),
+			"Set a non-negative finite latency_ref_ttft_ms in milliseconds")
+	}
+	if isInvalidFloat(n.LatencyRefTBTMs) || n.LatencyRefTBTMs < 0 {
+		v.add(GuardCode07, SeverityError, "routing.normalization.latency_ref_tbt_ms",
+			fmt.Sprintf("latency_ref_tbt_ms must be finite and >= 0, got %v", n.LatencyRefTBTMs),
+			"Set a non-negative finite latency_ref_tbt_ms in milliseconds")
+	}
 	if isInvalidFloat(n.KVSoftCap) || isInvalidFloat(n.KVHardCap) ||
 		n.KVSoftCap <= 0 || n.KVHardCap > 1.0 || n.KVSoftCap >= n.KVHardCap {
 		v.add(GuardCode07, SeverityError, "routing.normalization.kv_caps",
@@ -1538,6 +1612,63 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 			"invalid circuit_breaker threshold, cooldown, or sliding-window bounds",
 			"Ensure positive timeouts/counts, 0 < zombie_rate_threshold <= 1.0, and max_cooldown_ms >= open_cooldown_ms")
 	}
+	if cb.WindowZombieCountToTrip < 0 {
+		v.add(GuardCode07, SeverityError, "circuit_breaker.window_zombie_count_to_trip",
+			fmt.Sprintf("window_zombie_count_to_trip must be >= 0, got %d", cb.WindowZombieCountToTrip),
+			"Set window_zombie_count_to_trip >= 0 (0 disables)")
+	}
+	if isInvalidFloat(cb.SlowBurnTTFTRatio) || cb.SlowBurnTTFTRatio < 0 || (cb.SlowBurnTTFTRatio > 0 && cb.SlowBurnTTFTRatio < 1.0) {
+		v.add(GuardCode07, SeverityError, "circuit_breaker.slow_burn_ttft_ratio",
+			fmt.Sprintf("slow_burn_ttft_ratio must be 0 or >= 1.0, got %v", cb.SlowBurnTTFTRatio),
+			"Set slow_burn_ttft_ratio >= 1.0 (e.g. 4.0) or 0 to disable")
+	}
+	if isInvalidFloat(cb.SlowBurnTTFTMs) || cb.SlowBurnTTFTMs < 0 {
+		v.add(GuardCode07, SeverityError, "circuit_breaker.slow_burn_ttft_ms",
+			fmt.Sprintf("slow_burn_ttft_ms must be finite and >= 0, got %v", cb.SlowBurnTTFTMs),
+			"Set slow_burn_ttft_ms >= 0 in milliseconds")
+	}
+	if cb.SlowBurnMinSamples < 0 {
+		v.add(GuardCode07, SeverityError, "circuit_breaker.slow_burn_min_samples",
+			fmt.Sprintf("slow_burn_min_samples must be >= 0, got %d", cb.SlowBurnMinSamples),
+			"Set slow_burn_min_samples >= 0 (0 defaults to 5)")
+	}
+
+	// Per-pool and per-slice timeout and queue cap overrides
+	for _, p := range v.cfg.Pools {
+		pScope := "pool:" + p.PoolID
+		if p.TTFTTimeoutMs < 0 || p.MaxTBTStallMs < 0 {
+			v.add(GuardCode07, SeverityError, pScope+".timeouts",
+				fmt.Sprintf("pool timeout overrides must be >= 0 (ttft_timeout_ms=%d max_tbt_stall_ms=%d)", p.TTFTTimeoutMs, p.MaxTBTStallMs),
+				"Set non-negative pool timeout overrides in milliseconds (0 inherits global)")
+		}
+		for _, sl := range p.Slices {
+			slScope := "slice:" + sl.SliceID
+			if sl.TTFTTimeoutMs < 0 || sl.MaxTBTStallMs < 0 {
+				v.add(GuardCode07, SeverityError, slScope+".timeouts",
+					fmt.Sprintf("slice timeout overrides must be >= 0 (ttft_timeout_ms=%d max_tbt_stall_ms=%d)", sl.TTFTTimeoutMs, sl.MaxTBTStallMs),
+					"Set non-negative slice timeout overrides in milliseconds (0 inherits pool/global)")
+			}
+			if sl.QueueSoftCap < 0 || sl.QueueHardCap < 0 {
+				v.add(GuardCode07, SeverityError, slScope+".queue_caps",
+					fmt.Sprintf("slice queue caps must be >= 0 (soft=%d hard=%d)", sl.QueueSoftCap, sl.QueueHardCap),
+					"Set non-negative slice queue_soft_cap and queue_hard_cap")
+			} else {
+				effSoft := sl.QueueSoftCap
+				if effSoft == 0 {
+					effSoft = n.QueueSoftCap
+				}
+				effHard := sl.QueueHardCap
+				if effHard == 0 {
+					effHard = n.QueueHardCap
+				}
+				if effSoft > 0 && effHard > 0 && effSoft >= effHard {
+					v.add(GuardCode07, SeverityError, slScope+".queue_caps",
+						fmt.Sprintf("effective slice queue caps invalid (soft=%d hard=%d): require soft < hard", effSoft, effHard),
+						"Ensure effective queue_soft_cap < queue_hard_cap on this slice")
+				}
+			}
+		}
+	}
 	if cb.EjectScope != "slice" && cb.EjectScope != "gpu" && cb.EjectScope != "node" {
 		v.add(GuardCode07, SeverityError, "circuit_breaker.eject_scope",
 			fmt.Sprintf("invalid eject_scope %q", cb.EjectScope),
@@ -1575,20 +1706,20 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 }
 
 func (v *validatorCtx) validateScoreWeights(scope string, w ScoreWeights, allowStickyOverload bool) {
-	if isInvalidFloat(w.WCache) || isInvalidFloat(w.WQueue) || isInvalidFloat(w.WCost) {
+	if isInvalidFloat(w.WCache) || isInvalidFloat(w.WQueue) || isInvalidFloat(w.WCost) || isInvalidFloat(w.WLatency) {
 		v.add(GuardCode07, SeverityError, scope, "score weights must be finite numbers", "Use finite values in [0.0, 1.0]")
 		return
 	}
-	if w.WCache < 0 || w.WQueue <= 0 || w.WCost < 0 {
+	if w.WCache < 0 || w.WQueue <= 0 || w.WCost < 0 || w.WLatency < 0 {
 		v.add(GuardCode07, SeverityError, scope,
-			fmt.Sprintf("invalid score weights (w_cache=%.4f w_queue=%.4f w_cost=%.4f): require w_cache>=0, w_queue>0, w_cost>=0", w.WCache, w.WQueue, w.WCost),
+			fmt.Sprintf("invalid score weights (w_cache=%.4f w_queue=%.4f w_cost=%.4f w_latency=%.4f): require w_cache>=0, w_queue>0, w_cost>=0, w_latency>=0", w.WCache, w.WQueue, w.WCost, w.WLatency),
 			"Set non-negative weights with w_queue > 0")
 	}
-	sum := w.WCache + w.WQueue + w.WCost
+	sum := w.WCache + w.WQueue + w.WCost + w.WLatency
 	if math.Abs(sum-1.0) > 1e-6 {
 		v.add(GuardCode07, SeverityError, scope,
 			fmt.Sprintf("score weights sum to %.6f (must equal 1.0 ± 1e-6)", sum),
-			"Adjust w_cache, w_queue, and w_cost to sum to 1.0")
+			"Adjust w_cache, w_queue, w_cost, and w_latency to sum to 1.0")
 	}
 	if w.WQueue <= w.WCache {
 		if allowStickyOverload {

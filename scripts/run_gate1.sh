@@ -22,7 +22,7 @@ GO_TEST_STDERR="reports/go_test.stderr.log"
 printf '{"binaries": [], "sha256sums_verified": false, "all_static_verified": false}\n' > "${BINARY_AUDIT_JSON}"
 printf '{"cases": [], "total": 0, "passed": 0, "failed": 0}\n' > "${CLI_E2E_JSON}"
 
-VERSION="${MESH_VERSION:-v0.1.1-gate1}"
+VERSION="${MESH_VERSION:-v0.1.2-gate2}"
 GIT_SHA="${GIT_SHA:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"
 BUILD_DATE="$(python3 - <<'PY'
 import datetime as dt

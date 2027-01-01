@@ -79,6 +79,7 @@ type sliceEntry struct {
 	snap     SliceMetricsSnapshot
 
 	// Rolling prefix cache counter tracking (protected by Scraper.mu).
+	scrapeSeq       uint64
 	hasPrevCounters bool
 	prevCacheHits   float64
 	prevCacheQuery  float64
@@ -684,6 +685,7 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target *scrapeTarget) {
 	}
 
 	// Preserve proxy-observed latencies across scrapes.
+	entry.scrapeSeq++
 	parsed.SliceID = target.sliceID
 	parsed.PoolID = target.poolID
 	parsed.Adapter = target.adapter
@@ -691,6 +693,7 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target *scrapeTarget) {
 	parsed.ObservedTTFTMs = entry.snap.ObservedTTFTMs
 	parsed.ObservedTBTMs = entry.snap.ObservedTBTMs
 	parsed.ObservedAt = observedAt
+	parsed.ScrapeSeq = entry.scrapeSeq
 	parsed.ScrapeOK = true
 	parsed.Fresh = true
 	parsed.LastError = ""
@@ -770,12 +773,14 @@ func (s *Scraper) recordFailure(target *scrapeTarget, errMsg string, resetToPass
 		s.slices[target.sliceID] = entry
 	}
 
+	entry.scrapeSeq++
 	if resetToPassive || entry.snap.ObservedAt.IsZero() {
 		ttft := entry.snap.ObservedTTFTMs
 		tbt := entry.snap.ObservedTBTMs
 		entry.snap = newEmptySnapshot(target.sliceID, target.poolID, target.adapter)
 		entry.snap.ObservedTTFTMs = ttft
 		entry.snap.ObservedTBTMs = tbt
+		entry.snap.ScrapeSeq = entry.scrapeSeq
 		entry.snap.LastError = errMsg
 		entry.hasPrevCounters = false
 		entry.prevCacheHits = 0
@@ -783,6 +788,7 @@ func (s *Scraper) recordFailure(target *scrapeTarget, errMsg string, resetToPass
 		entry.lastRollingRate = -1.0
 	} else {
 		entry.snap.ScrapeOK = false
+		entry.snap.ScrapeSeq = entry.scrapeSeq
 		entry.snap.LastError = errMsg
 		entry.snap.Fresh = s.isFreshEntry(entry, now)
 	}

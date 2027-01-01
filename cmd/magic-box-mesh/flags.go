@@ -122,6 +122,22 @@ func isHelpErr(err error) bool {
 	return errors.Is(err, flag.ErrHelp)
 }
 
+// stringSliceFlag collects repeatable flag values (e.g. --node-fragment).
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(v string) error {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return errors.New("flag value must not be empty")
+	}
+	*s = append(*s, trimmed)
+	return nil
+}
+
 // resolveMeshPath reconciles --mesh, --config, -c, and an optional single positional argument.
 func resolveMeshPath(meshFlag, configFlag, shortConfigFlag string, positionals []string, required bool) (string, error) {
 	if len(positionals) > 1 {

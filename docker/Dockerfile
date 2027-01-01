@@ -6,7 +6,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm@sha256:d545147393d9f53226b
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=v0.1.1-gate1
+ARG VERSION=v0.1.2-gate2
 ARG GIT_SHA=dev
 ARG BUILD_DATE=unknown
 
@@ -26,7 +26,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
-ARG VERSION=v0.1.1-gate1
+ARG VERSION=v0.1.2-gate2
 ARG GIT_SHA=dev
 
 LABEL org.opencontainers.image.title="magic-box-mesh" \

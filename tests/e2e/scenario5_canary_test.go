@@ -227,7 +227,7 @@ func TestE2E_CanaryAutoRollback(t *testing.T) {
 	}
 
 	// Step 3: Clear surgical fault, wait past WindowSec (1s) so non-sticky windows would expire,
-	// and verify 0/30 requests touch surgical (including X-MagicBox-Canary: force) — proving ZERO oscillation!
+	// and verify 0/30 requests touch surgical (including X-MagicBox-Canary: force), proving ZERO oscillation!
 	if !waitUntil(2*time.Second, 10*time.Millisecond, func() bool {
 		return bSurgical.ActiveRequests.Load() == 0 && bVanilla.ActiveRequests.Load() == 0
 	}) {

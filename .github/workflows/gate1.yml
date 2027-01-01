@@ -40,7 +40,7 @@ jobs:
       GOTOOLCHAIN: local
       REQUIRE_GOLANGCI_LINT: "true"
       GIT_SHA: ${{ github.sha }}
-      MESH_VERSION: v0.1.1-gate1
+      MESH_VERSION: v0.1.2-gate2
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -103,7 +103,7 @@ jobs:
               "git_sha": os.environ.get("GITHUB_SHA", ""),
               "git_ref": os.environ.get("GITHUB_REF", ""),
               "run_id": os.environ.get("GITHUB_RUN_ID", ""),
-              "mesh_version": os.environ.get("MESH_VERSION", "v0.1.1-gate1"),
+              "mesh_version": os.environ.get("MESH_VERSION", "v0.1.2-gate2"),
               "overall_status": report_status,
               "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
               "sha256_digests": digests,

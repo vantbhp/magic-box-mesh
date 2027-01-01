@@ -49,6 +49,7 @@ type serveOptions struct {
 	adminListenOverride string
 	allowPublicBind     bool
 	logFormat           string
+	nodeFragments       []string
 	hooks               *serveHooks
 }
 
@@ -57,6 +58,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, hook
 		"mesh":              {kind: flagKindValue},
 		"config":            {kind: flagKindValue},
 		"c":                 {kind: flagKindValue},
+		"node-fragment":     {kind: flagKindValue},
 		"listen":            {kind: flagKindValue},
 		"admin-listen":      {kind: flagKindValue},
 		"allow-public-bind": {kind: flagKindBool},
@@ -75,12 +77,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, hook
 	fs.SetOutput(io.Discard)
 
 	var meshFlag, configFlag, shortConfigFlag string
+	var nodeFragments stringSliceFlag
 	var opts serveOptions
 	opts.hooks = hooks
 
 	fs.StringVar(&meshFlag, "mesh", "", "path to mesh.yaml")
 	fs.StringVar(&configFlag, "config", "", "alias for --mesh")
 	fs.StringVar(&shortConfigFlag, "c", "", "short alias for --mesh")
+	fs.Var(&nodeFragments, "node-fragment", "repeatable path to magic-box-node/v1 node fragment YAML")
 	fs.StringVar(&opts.listenOverride, "listen", "", "override network.listen_data_plane")
 	fs.StringVar(&opts.adminListenOverride, "admin-listen", "", "override network.listen_admin")
 	fs.BoolVar(&opts.allowPublicBind, "allow-public-bind", false, "CLI half of TRAP-08 public-bind double-lock")
@@ -100,6 +104,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, hook
 		_, _ = fmt.Fprintf(stderr, "error [CLI-FLAGS]: unsupported --log-format %q (expected text or json)\n", opts.logFormat)
 		return exitError
 	}
+	opts.nodeFragments = append([]string(nil), nodeFragments...)
 
 	meshPath, pathErr := resolveMeshPath(meshFlag, configFlag, shortConfigFlag, fs.Args(), true)
 	if pathErr != nil {
@@ -107,7 +112,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, hook
 		return exitError
 	}
 
-	cfg, loadErr := planner.LoadConfig(meshPath)
+	cfg, loadErr := planner.LoadConfigWithFragments(meshPath, opts.nodeFragments)
 	if loadErr != nil {
 		_, _ = fmt.Fprintf(stderr, "error [MESH-LOAD]: %v\n", loadErr)
 		return exitError
@@ -205,14 +210,21 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 	breakers := breaker.NewManager(cfg.CircuitBreaker, sliceIDs, breakerOpts...)
 
 	var markReadyCallback atomic.Pointer[func()]
+	var scraperRef atomic.Pointer[telemetry.Scraper]
 	scraper := telemetry.NewScraper(
 		cfg.Telemetry,
 		cfg.Pools,
 		telemetry.WithOnSnapshot(func(snap telemetry.SliceMetricsSnapshot) {
+			var inFlight int64
+			if sc := scraperRef.Load(); sc != nil {
+				inFlight = sc.LocalInFlight(snap.SliceID)
+			}
 			breakers.ObserveTelemetry(snap.SliceID, breaker.TelemetrySample{
-				ScrapeOK:   snap.ScrapeOK,
-				KVUsage:    snap.KVUsage,
-				ObservedAt: snap.ObservedAt,
+				ScrapeOK:       snap.ScrapeOK,
+				KVUsage:        snap.KVUsage,
+				ActiveInFlight: inFlight,
+				ScrapeSeq:      snap.ScrapeSeq,
+				ObservedAt:     snap.ObservedAt,
 			})
 			if snap.ScrapeOK {
 				if fnPtr := markReadyCallback.Load(); fnPtr != nil && *fnPtr != nil {
@@ -221,15 +233,17 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 			}
 		}),
 	)
+	scraperRef.Store(scraper)
 
 	canaries := canary.NewController(cfg.Canary)
 
 	rtr, rtrErr := router.NewRouter(router.Dependencies{
-		Config:     cfg,
-		ConfigPath: meshPath,
-		Metrics:    scraper,
-		Breakers:   breakers,
-		Canaries:   canaries,
+		Config:        cfg,
+		ConfigPath:    meshPath,
+		NodeFragments: opts.nodeFragments,
+		Metrics:       scraper,
+		Breakers:      breakers,
+		Canaries:      canaries,
 	})
 	if rtrErr != nil {
 		_ = canaries.Close()
@@ -364,7 +378,7 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 				logger.Warn("SIGHUP received but no mesh config path is set; skipping reload")
 				continue
 			}
-			newCfg, loadErr := planner.LoadConfig(meshPath)
+			newCfg, loadErr := planner.LoadConfigWithFragments(meshPath, opts.nodeFragments)
 			if loadErr != nil {
 				logger.Error("SIGHUP reload failed to load config; keeping active snapshot", "path", meshPath, "error", loadErr)
 				continue
@@ -561,11 +575,12 @@ func validateServeBindSecurity(
 
 func printServeUsage(w io.Writer) {
 	_, _ = io.WriteString(w, `Usage:
-  magic-box-mesh serve [--mesh <mesh.yaml>] [--listen <ip:port>] [--admin-listen <ip:port>] [--allow-public-bind] [--log-format text|json]
-  magic-box-mesh serve <mesh.yaml> [--listen <ip:port>] [--admin-listen <ip:port>] [--log-format text|json]
+  magic-box-mesh serve [--mesh <mesh.yaml>] [--node-fragment <frag.yaml> ...] [--listen <ip:port>] [--admin-listen <ip:port>] [--allow-public-bind] [--log-format text|json]
+  magic-box-mesh serve <mesh.yaml> [--node-fragment <frag.yaml> ...] [--listen <ip:port>] [--admin-listen <ip:port>] [--log-format text|json]
 
 Flags:
   --mesh, --config, -c <path>   Path to mesh.yaml configuration file
+  --node-fragment <path>        Repeatable magic-box-node/v1 fragment YAML to merge into mesh
   --listen <ip:port>            Override network.listen_data_plane
   --admin-listen <ip:port>      Override network.listen_admin
   --allow-public-bind           CLI half of TRAP-08 public-bind double-lock

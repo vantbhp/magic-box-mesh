@@ -324,6 +324,7 @@ func TestSSEParser_LargeToolCallAndByteByByteFragmentation(t *testing.T) {
 		defer backDrip.Close()
 
 		cfg := makeSimpleTwoSliceMesh(back.URL(), backDrip.URL())
+		cfg.Routing.TrustInternalRoutingHeaders = true
 		rt, err := NewRouter(Dependencies{Config: cfg, PrefixSeed: []byte("seed-sse")})
 		if err != nil {
 			t.Fatalf("NewRouter: %v", err)
@@ -1520,6 +1521,8 @@ func TestRouter_VendorPinningFailClosedAndBreakerTripPrefixInvalidation(t *testi
 	defer backTrn.Close()
 
 	cfg := makeSimpleTwoSliceMesh(backNV.URL(), backTrn.URL())
+	cfg.Network.ExposeDebugHeaders = true
+	cfg.Routing.TrustInternalRoutingHeaders = true
 	cfg.Nodes[1].Vendor = planner.VendorAWSNeuron
 	cfg.Pools[1].Vendor = planner.VendorAWSNeuron
 

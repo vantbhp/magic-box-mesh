@@ -1,0 +1,19 @@
+{
+  "model_name": "qwen4-35b",
+  "timestamp_utc": "2027-01-01T16:12:31Z",
+  "results": {
+    "ifeval": {
+      "prompt_level_strict_acc,none": 0.7245841035120147,
+      "inst_level_strict_acc,none": 0.7997601918465228,
+      "prompt_level_loose_acc,none": 0.7818853974121996,
+      "inst_level_loose_acc,none": 0.8369304556354916
+    }
+  },
+  "meta": {
+    "n_samples": 541,
+    "ok_200": 541,
+    "truncated_length": 144,
+    "retries_503": 0,
+    "duration_s": 472.23
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "schema_version": "magic-box-mesh/cli-v1",
+  "command": "validate",
+  "mesh_name": "h100nvl-chaos-runtime",
+  "status": "PASS",
+  "exit_code": 0,
+  "strict": true,
+  "timestamp_utc": "2027-01-01T15:37:33Z",
+  "summary": {
+    "errors": 0,
+    "warnings": 0,
+    "infos": 2
+  },
+  "diagnostics": [
+    {
+      "code": "MESH-GUARD-05",
+      "severity": "INFO",
+      "scope": "pool:pool-h100nvl-muse-glimmer-30b",
+      "message": "awq_int4 weight-only dequantization active on Hopper H100_NVL",
+      "remediation": "Keep require_native_quant: false for AWQ INT4 models"
+    },
+    {
+      "code": "MESH-GUARD-05",
+      "severity": "INFO",
+      "scope": "pool:pool-h100nvl-qwen4-35b",
+      "message": "awq_int4 weight-only dequantization active on Hopper H100_NVL",
+      "remediation": "Keep require_native_quant: false for AWQ INT4 models"
+    }
+  ],
+  "data": {
+    "mesh_name": "h100nvl-chaos-runtime",
+    "cluster_id": "brev-2x-h100nvl-chaos-01",
+    "valid": true,
+    "node_count": 2,
+    "fabric_domain_count": 2,
+    "pool_count": 3,
+    "slice_count": 3,
+    "model_count": 3,
+    "violations": [
+      {
+        "code": "MESH-GUARD-05",
+        "severity": "INFO",
+        "scope": "pool:pool-h100nvl-muse-glimmer-30b",
+        "message": "awq_int4 weight-only dequantization active on Hopper H100_NVL",
+        "remediation": "Keep require_native_quant: false for AWQ INT4 models"
+      },
+      {
+        "code": "MESH-GUARD-05",
+        "severity": "INFO",
+        "scope": "pool:pool-h100nvl-qwen4-35b",
+        "message": "awq_int4 weight-only dequantization active on Hopper H100_NVL",
+        "remediation": "Keep require_native_quant: false for AWQ INT4 models"
+      }
+    ]
+  }
+}

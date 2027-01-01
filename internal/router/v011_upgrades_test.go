@@ -98,6 +98,7 @@ network:
   listen_data_plane: "127.0.0.1:8080"
   listen_admin: "127.0.0.1:9090"
   require_private_bind: true
+  expose_debug_headers: true
   allowed_cidrs:
     - "127.0.0.0/8"
   auth:
@@ -665,10 +666,11 @@ func TestRouter_APIProtocolsContextRoleParityRoutesAndAnthropicAuth(t *testing.T
 		Kind:       planner.CanonicalKind,
 		Metadata:   planner.MetadataConfig{Name: "parity-mesh", ClusterID: "parity-01", Environment: "gate1_mock"},
 		Network: planner.NetworkConfig{
-			Mode:            planner.NetworkLoopbackMock,
-			ListenDataPlane: "127.0.0.1:8080",
-			ListenAdmin:     "127.0.0.1:9090",
-			Auth:            &planner.AuthConfig{DataPlaneBearerEnv: "DP_KEY"},
+			Mode:               planner.NetworkLoopbackMock,
+			ListenDataPlane:    "127.0.0.1:8080",
+			ListenAdmin:        "127.0.0.1:9090",
+			ExposeDebugHeaders: true,
+			Auth:               &planner.AuthConfig{DataPlaneBearerEnv: "DP_KEY"},
 		},
 		Routing: planner.RoutingConfig{
 			Algorithm:     "strict_priority",
@@ -886,8 +888,8 @@ func TestRouter_AdminFailClosedCanaryPinCleanupAndPrometheusCounters(t *testing.
 			APIVersion: planner.CanonicalAPIVersion,
 			Kind:       planner.CanonicalKind,
 			Metadata:   planner.MetadataConfig{Name: "canary-pin-test", ClusterID: "cp-01", Environment: "gate1_mock"},
-			Network:    planner.NetworkConfig{Mode: planner.NetworkLoopbackMock, ListenDataPlane: "127.0.0.1:8080", ListenAdmin: "127.0.0.1:9090"},
-			Routing:    planner.RoutingConfig{Algorithm: "composite_kv_queue_cost", Weights: planner.ScoreWeights{WCache: 0.35, WQueue: 0.55, WCost: 0.10}},
+			Network:    planner.NetworkConfig{Mode: planner.NetworkLoopbackMock, ListenDataPlane: "127.0.0.1:8080", ListenAdmin: "127.0.0.1:9090", ExposeDebugHeaders: true},
+			Routing:    planner.RoutingConfig{Algorithm: "composite_kv_queue_cost", TrustInternalRoutingHeaders: true, Weights: planner.ScoreWeights{WCache: 0.35, WQueue: 0.55, WCost: 0.10}},
 			Telemetry:  planner.TelemetryConfig{Enabled: planner.BoolPtr(false)},
 			CircuitBreaker: planner.CircuitBreakerConfig{
 				Enabled:        planner.BoolPtr(true),

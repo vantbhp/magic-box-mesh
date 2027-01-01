@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"sort"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -18,59 +21,289 @@ const (
 	maxYAMLAlias = 100
 )
 
-// LoadConfig reads a mesh.yaml file from disk with a strict 2 MiB size cap and decodes it via ParseConfig.
-func LoadConfig(path string) (*MeshConfig, error) {
+func readLimitedYAMLFile(path, label string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open mesh config %q: %w", path, err)
+		return nil, fmt.Errorf("open %s %q: %w", label, path, err)
 	}
 	defer func() {
 		_ = f.Close()
 	}()
 
 	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > MaxConfigFileBytes {
-		return nil, fmt.Errorf("mesh config %q exceeds maximum size of %d bytes", path, MaxConfigFileBytes)
+		return nil, fmt.Errorf("%s %q exceeds maximum size of %d bytes", label, path, MaxConfigFileBytes)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, MaxConfigFileBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read mesh config %q: %w", path, err)
+		return nil, fmt.Errorf("read %s %q: %w", label, path, err)
 	}
 	if int64(len(data)) > MaxConfigFileBytes {
-		return nil, fmt.Errorf("mesh config %q exceeds maximum size of %d bytes", path, MaxConfigFileBytes)
+		return nil, fmt.Errorf("%s %q exceeds maximum size of %d bytes", label, path, MaxConfigFileBytes)
 	}
-
-	return ParseConfig(data)
+	return data, nil
 }
 
-// ParseConfig strictly decodes a single-document YAML MeshConfig using KnownFields(true),
-// guards against YAML alias/depth bombs, and applies canonical defaults.
-func ParseConfig(data []byte) (*MeshConfig, error) {
+func validateSingleYAMLDocument(data []byte, label string) error {
 	if int64(len(data)) > MaxConfigFileBytes {
-		return nil, fmt.Errorf("mesh config payload exceeds maximum size of %d bytes", MaxConfigFileBytes)
+		return fmt.Errorf("%s payload exceeds maximum size of %d bytes", label, MaxConfigFileBytes)
 	}
 
-	// Pass 1: AST safety pass (empty check, single-document check, depth & alias bounds).
 	var rootNode yaml.Node
 	nodeDec := yaml.NewDecoder(bytes.NewReader(data))
 	if err := nodeDec.Decode(&rootNode); err != nil {
 		if errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("empty YAML mesh configuration")
+			return fmt.Errorf("empty YAML %s", label)
 		}
-		return nil, fmt.Errorf("parse YAML syntax: %w", err)
+		return fmt.Errorf("parse YAML syntax: %w", err)
 	}
 
 	var extraNode yaml.Node
 	if err := nodeDec.Decode(&extraNode); !errors.Is(err, io.EOF) {
 		if err == nil {
-			return nil, fmt.Errorf("multiple YAML documents are not allowed in mesh configuration")
+			return fmt.Errorf("multiple YAML documents are not allowed in %s", label)
 		}
-		return nil, fmt.Errorf("invalid trailing YAML document: %w", err)
+		return fmt.Errorf("invalid trailing YAML document: %w", err)
 	}
 
 	nodeCount := 0
 	aliasCount := 0
-	if err := inspectYAMLNode(&rootNode, 0, &nodeCount, &aliasCount); err != nil {
+	return inspectYAMLNode(&rootNode, 0, &nodeCount, &aliasCount)
+}
+
+// LoadConfig reads a mesh.yaml file from disk with a strict 2 MiB size cap and decodes it via ParseConfig.
+func LoadConfig(path string) (*MeshConfig, error) {
+	data, err := readLimitedYAMLFile(path, "mesh config")
+	if err != nil {
+		return nil, err
+	}
+	return ParseConfig(data)
+}
+
+// LoadConfigWithFragments loads a base mesh.yaml and deterministically merges zero or more
+// magic-box-node/v1 node fragments before applying canonical defaults.
+func LoadConfigWithFragments(basePath string, fragmentPaths []string) (*MeshConfig, error) {
+	if len(fragmentPaths) == 0 {
+		return LoadConfig(basePath)
+	}
+	baseData, err := readLimitedYAMLFile(basePath, "mesh config")
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := parseConfigRaw(baseData)
+	if err != nil {
+		return nil, err
+	}
+
+	fragments := make([]*NodeFragment, 0, len(fragmentPaths))
+	for _, fragPath := range fragmentPaths {
+		frag, fragErr := LoadNodeFragment(fragPath)
+		if fragErr != nil {
+			return nil, fmt.Errorf("load node fragment %q: %w", fragPath, fragErr)
+		}
+		fragments = append(fragments, frag)
+	}
+
+	if err := MergeNodeFragments(cfg, fragments); err != nil {
+		return nil, err
+	}
+	ApplyDefaults(cfg)
+	return cfg, nil
+}
+
+// LoadNodeFragment reads a magic-box-node/v1 YAML fragment from disk with a strict 2 MiB cap.
+func LoadNodeFragment(path string) (*NodeFragment, error) {
+	data, err := readLimitedYAMLFile(path, "node fragment")
+	if err != nil {
+		return nil, err
+	}
+	return ParseNodeFragment(data)
+}
+
+// ParseNodeFragment strictly decodes a single-document magic-box-node/v1 YAML fragment
+// using KnownFields(true) and YAML depth/alias bomb guards.
+func ParseNodeFragment(data []byte) (*NodeFragment, error) {
+	if err := validateSingleYAMLDocument(data, "node fragment"); err != nil {
+		return nil, err
+	}
+
+	var frag NodeFragment
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&frag); err != nil {
+		return nil, fmt.Errorf("decode node fragment: %w", err)
+	}
+
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("multiple YAML documents are not allowed in node fragment")
+	}
+
+	if strings.TrimSpace(frag.SchemaVersion) != CanonicalNodeFragmentVersion {
+		return nil, fmt.Errorf("unsupported node fragment schema_version %q (expected %q)",
+			frag.SchemaVersion, CanonicalNodeFragmentVersion)
+	}
+	return &frag, nil
+}
+
+// MergeNodeFragments deterministically merges magic-box-node/v1 fragments into base:
+// - fabric_domains are deduplicated by domain_id (failing on conflicting specifications)
+// - duplicate node_id or pool_id values fail explicitly
+// - models sharing a model_id union pool_ids, aliases, capabilities, and api_protocols deterministically
+func MergeNodeFragments(base *MeshConfig, fragments []*NodeFragment) error {
+	if base == nil {
+		return errors.New("cannot merge node fragments into nil MeshConfig")
+	}
+
+	domainIdx := make(map[string]int, len(base.FabricDomains))
+	for i, d := range base.FabricDomains {
+		domainIdx[d.DomainID] = i
+	}
+	seenNodes := make(map[string]bool, len(base.Nodes))
+	for _, n := range base.Nodes {
+		seenNodes[n.NodeID] = true
+	}
+	seenPools := make(map[string]bool, len(base.Pools))
+	for _, p := range base.Pools {
+		seenPools[p.PoolID] = true
+	}
+	modelIdx := make(map[string]int, len(base.Models))
+	for i, m := range base.Models {
+		modelIdx[m.ModelID] = i
+	}
+
+	for fragNum, frag := range fragments {
+		if frag == nil {
+			continue
+		}
+		for _, d := range frag.FabricDomains {
+			if existingPos, exists := domainIdx[d.DomainID]; exists {
+				existing := &base.FabricDomains[existingPos]
+				if err := mergeFabricDomain(existing, d); err != nil {
+					return fmt.Errorf("fragment[%d] fabric_domain %q conflict: %w", fragNum, d.DomainID, err)
+				}
+			} else {
+				domainIdx[d.DomainID] = len(base.FabricDomains)
+				base.FabricDomains = append(base.FabricDomains, d)
+			}
+		}
+
+		for _, n := range frag.Nodes {
+			if seenNodes[n.NodeID] {
+				return fmt.Errorf("fragment[%d]: duplicate node_id %q", fragNum, n.NodeID)
+			}
+			seenNodes[n.NodeID] = true
+			base.Nodes = append(base.Nodes, n)
+		}
+
+		for _, p := range frag.Pools {
+			if seenPools[p.PoolID] {
+				return fmt.Errorf("fragment[%d]: duplicate pool_id %q", fragNum, p.PoolID)
+			}
+			seenPools[p.PoolID] = true
+			base.Pools = append(base.Pools, p)
+		}
+
+		for _, m := range frag.Models {
+			if existingPos, exists := modelIdx[m.ModelID]; exists {
+				existing := &base.Models[existingPos]
+				existing.PoolIDs = unionStringsDeterministic(existing.PoolIDs, m.PoolIDs)
+				existing.Aliases = unionStringsDeterministic(existing.Aliases, m.Aliases)
+				existing.Capabilities = unionStringsDeterministic(existing.Capabilities, m.Capabilities)
+				existing.APIProtocols = unionStringsDeterministic(existing.APIProtocols, m.APIProtocols)
+				if existing.DisplayName == "" {
+					existing.DisplayName = m.DisplayName
+				}
+				if existing.DefaultSLATier == "" {
+					existing.DefaultSLATier = m.DefaultSLATier
+				}
+			} else {
+				cp := m
+				cp.PoolIDs = unionStringsDeterministic(nil, m.PoolIDs)
+				cp.Aliases = unionStringsDeterministic(nil, m.Aliases)
+				cp.Capabilities = unionStringsDeterministic(nil, m.Capabilities)
+				cp.APIProtocols = unionStringsDeterministic(nil, m.APIProtocols)
+				modelIdx[m.ModelID] = len(base.Models)
+				base.Models = append(base.Models, cp)
+			}
+		}
+	}
+
+	return nil
+}
+
+func normalizeDomainScope(scope string) string {
+	if strings.TrimSpace(scope) == "" {
+		return "intra_node"
+	}
+	return strings.TrimSpace(scope)
+}
+
+func mergeFabricDomain(existing *FabricDomainConfig, incoming FabricDomainConfig) error {
+	exScope := normalizeDomainScope(existing.Scope)
+	inScope := normalizeDomainScope(incoming.Scope)
+	if existing.Vendor != incoming.Vendor ||
+		existing.InterconnectKind != incoming.InterconnectKind ||
+		existing.CollectiveStack != incoming.CollectiveStack ||
+		exScope != inScope ||
+		existing.MTU != incoming.MTU {
+		return fmt.Errorf("spec mismatch (vendor=%s/%s interconnect=%s/%s stack=%s/%s scope=%s/%s mtu=%d/%d)",
+			existing.Vendor, incoming.Vendor,
+			existing.InterconnectKind, incoming.InterconnectKind,
+			existing.CollectiveStack, incoming.CollectiveStack,
+			exScope, inScope,
+			existing.MTU, incoming.MTU,
+		)
+	}
+	if exScope == "inter_node" {
+		merged := unionStringsDeterministic(existing.NodeIDs, incoming.NodeIDs)
+		sort.Strings(merged)
+		existing.NodeIDs = merged
+		return nil
+	}
+	exNodes := slices.Clone(existing.NodeIDs)
+	inNodes := slices.Clone(incoming.NodeIDs)
+	sort.Strings(exNodes)
+	sort.Strings(inNodes)
+	if !slices.Equal(exNodes, inNodes) {
+		return fmt.Errorf("intra_node domain node_ids differ (%v vs %v)", existing.NodeIDs, incoming.NodeIDs)
+	}
+	return nil
+}
+
+func unionStringsDeterministic(base, extra []string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, s := range base {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	for _, s := range extra {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+// ParseConfig strictly decodes a single-document YAML MeshConfig using KnownFields(true),
+// guards against YAML alias/depth bombs, and applies canonical defaults.
+func ParseConfig(data []byte) (*MeshConfig, error) {
+	cfg, err := parseConfigRaw(data)
+	if err != nil {
+		return nil, err
+	}
+	ApplyDefaults(cfg)
+	return cfg, nil
+}
+
+func parseConfigRaw(data []byte) (*MeshConfig, error) {
+	if err := validateSingleYAMLDocument(data, "mesh configuration"); err != nil {
 		return nil, err
 	}
 
@@ -87,7 +320,6 @@ func ParseConfig(data []byte) (*MeshConfig, error) {
 		return nil, fmt.Errorf("multiple YAML documents are not allowed in mesh configuration")
 	}
 
-	ApplyDefaults(&cfg)
 	return &cfg, nil
 }
 
@@ -172,7 +404,7 @@ func ApplyDefaults(cfg *MeshConfig) {
 	if cfg.Routing.Algorithm == "" {
 		cfg.Routing.Algorithm = "composite_kv_queue_cost"
 	}
-	if cfg.Routing.Weights.WCache == 0 && cfg.Routing.Weights.WQueue == 0 && cfg.Routing.Weights.WCost == 0 {
+	if cfg.Routing.Weights.WCache == 0 && cfg.Routing.Weights.WQueue == 0 && cfg.Routing.Weights.WCost == 0 && cfg.Routing.Weights.WLatency == 0 {
 		cfg.Routing.Weights = ScoreWeights{
 			WCache: 0.35,
 			WQueue: 0.55,
@@ -297,10 +529,10 @@ func ApplyDefaults(cfg *MeshConfig) {
 		cfg.CircuitBreaker.OpenCooldownMs = 15000
 	}
 	if cfg.CircuitBreaker.MaxCooldownMs == 0 {
-		if cfg.CircuitBreaker.OpenCooldownMs > 120000 {
+		if cfg.CircuitBreaker.OpenCooldownMs > 60000 {
 			cfg.CircuitBreaker.MaxCooldownMs = cfg.CircuitBreaker.OpenCooldownMs
 		} else {
-			cfg.CircuitBreaker.MaxCooldownMs = 120000
+			cfg.CircuitBreaker.MaxCooldownMs = 60000
 		}
 	}
 	if cfg.CircuitBreaker.HalfOpenMaxProbes == 0 {

@@ -479,9 +479,11 @@ func baseLoopbackMeshConfig(name string) *planner.MeshConfig {
 			ListenDataPlane:    "127.0.0.1:8080",
 			ListenAdmin:        "127.0.0.1:9090",
 			RequirePrivateBind: planner.BoolPtr(true),
+			ExposeDebugHeaders: true,
 		},
 		Routing: planner.RoutingConfig{
-			Algorithm: "composite_kv_queue_cost",
+			Algorithm:                   "composite_kv_queue_cost",
+			TrustInternalRoutingHeaders: true,
 			Weights: planner.ScoreWeights{
 				WCache: 0.35,
 				WQueue: 0.55,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-VERSION ?= v0.1.1-gate1
+VERSION ?= v0.1.2-gate2
 GIT_SHA ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 BUILD_DIR ?= build

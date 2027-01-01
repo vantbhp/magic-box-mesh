@@ -36,7 +36,7 @@ var hardwareCatalog = map[string]HardwareProfile{
 		NativeNVFP4:          false,
 		NativeMXFP4:          false,
 		NativeMXFP8:          false,
-		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig"},
+		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig", "nvidia_static_colocated"},
 		SupportedInterconnects: []string{
 			"nvswitch_4", "local_pcie", "infiniband_ndr", "roce_v2",
 		},
@@ -57,7 +57,7 @@ var hardwareCatalog = map[string]HardwareProfile{
 		NativeNVFP4:          false,
 		NativeMXFP4:          false,
 		NativeMXFP8:          false,
-		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig"},
+		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig", "nvidia_static_colocated"},
 		SupportedInterconnects: []string{
 			"nvlink_bridge_pair", "local_pcie", "infiniband_ndr", "roce_v2",
 		},
@@ -79,7 +79,7 @@ var hardwareCatalog = map[string]HardwareProfile{
 		NativeNVFP4:          false,
 		NativeMXFP4:          false,
 		NativeMXFP8:          false,
-		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig"},
+		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig", "nvidia_static_colocated"},
 		SupportedInterconnects: []string{
 			"nvswitch_4", "local_pcie", "infiniband_ndr", "roce_v2",
 		},
@@ -100,7 +100,7 @@ var hardwareCatalog = map[string]HardwareProfile{
 		NativeNVFP4:          true,
 		NativeMXFP4:          true,
 		NativeMXFP8:          true,
-		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig"},
+		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig", "nvidia_static_colocated"},
 		SupportedInterconnects: []string{
 			"nvswitch_5", "local_pcie", "infiniband_ndr", "roce_v2",
 		},
@@ -121,7 +121,7 @@ var hardwareCatalog = map[string]HardwareProfile{
 		NativeNVFP4:          true,
 		NativeMXFP4:          true,
 		NativeMXFP8:          true,
-		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig"},
+		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig", "nvidia_static_colocated"},
 		SupportedInterconnects: []string{
 			"nvswitch_5", "local_pcie", "infiniband_ndr", "roce_v2",
 		},

@@ -1,0 +1,18 @@
+{
+  "model_name": "qwen4-35b",
+  "timestamp_utc": "2027-01-01T16:14:49Z",
+  "results": {
+    "humaneval_plus": {
+      "humaneval_base_pass@1,none": 0.902,
+      "humaneval_plus_pass@1,none": 0.848
+    }
+  },
+  "meta": {
+    "n_samples": 164,
+    "ok_200": 164,
+    "truncated_length": 14,
+    "retries_503": 0,
+    "duration_s": 101.27,
+    "eval_rc": 0
+  }
+}

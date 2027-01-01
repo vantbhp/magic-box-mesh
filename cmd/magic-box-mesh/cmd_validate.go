@@ -24,13 +24,14 @@ type validateData struct {
 
 func runValidate(args []string, stdout, stderr io.Writer) int {
 	specs := map[string]flagSpec{
-		"mesh":   {kind: flagKindValue},
-		"config": {kind: flagKindValue},
-		"c":      {kind: flagKindValue},
-		"strict": {kind: flagKindBool},
-		"json":   {kind: flagKindBool},
-		"h":      {kind: flagKindBool},
-		"help":   {kind: flagKindBool},
+		"mesh":          {kind: flagKindValue},
+		"config":        {kind: flagKindValue},
+		"c":             {kind: flagKindValue},
+		"node-fragment": {kind: flagKindValue},
+		"strict":        {kind: flagKindBool},
+		"json":          {kind: flagKindBool},
+		"h":             {kind: flagKindBool},
+		"help":          {kind: flagKindBool},
 	}
 
 	wantJSON := hasJSONFlag(args)
@@ -42,10 +43,12 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var meshFlag, configFlag, shortConfigFlag string
+	var nodeFragments stringSliceFlag
 	var strict, jsonOut bool
 	fs.StringVar(&meshFlag, "mesh", "", "path to mesh.yaml")
 	fs.StringVar(&configFlag, "config", "", "alias for --mesh")
 	fs.StringVar(&shortConfigFlag, "c", "", "short alias for --mesh")
+	fs.Var(&nodeFragments, "node-fragment", "repeatable path to magic-box-node/v1 node fragment YAML")
 	fs.BoolVar(&strict, "strict", false, "exit with code 2 if any WARN diagnostic is present")
 	fs.BoolVar(&jsonOut, "json", false, "emit machine-readable JSON envelope")
 
@@ -62,7 +65,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return emitCLIError("validate", "", strict, jsonOut, "CLI-ARGS", pathErr.Error(), "Run 'magic-box-mesh validate --help'", stdout, stderr)
 	}
 
-	cfg, loadErr := planner.LoadConfig(meshPath)
+	cfg, loadErr := planner.LoadConfigWithFragments(meshPath, nodeFragments)
 	if loadErr != nil {
 		return emitCLIError("validate", "", strict, jsonOut, "MESH-LOAD", loadErr.Error(), "Verify mesh.yaml path, UTF-8 YAML syntax, and magic-box-mesh/v1 schema fields", stdout, stderr)
 	}
@@ -129,12 +132,13 @@ func printValidateText(w io.Writer, data validateData, env cliEnvelope) {
 
 func printValidateUsage(w io.Writer) {
 	_, _ = io.WriteString(w, `Usage:
-  magic-box-mesh validate [--mesh <mesh.yaml>] [--strict] [--json]
-  magic-box-mesh validate <mesh.yaml> [--strict] [--json]
+  magic-box-mesh validate [--mesh <mesh.yaml>] [--node-fragment <frag.yaml> ...] [--strict] [--json]
+  magic-box-mesh validate <mesh.yaml> [--node-fragment <frag.yaml> ...] [--strict] [--json]
 
 Flags:
-  --mesh, --config, -c <path>  Path to mesh.yaml configuration file
-  --strict                     Exit with code 2 when warnings are present
-  --json                       Emit universal CLI JSON envelope to stdout
+  --mesh, --config, -c <path>   Path to mesh.yaml configuration file
+  --node-fragment <path>        Repeatable magic-box-node/v1 fragment YAML to merge into mesh
+  --strict                      Exit with code 2 when warnings are present
+  --json                        Emit universal CLI JSON envelope to stdout
 `)
 }

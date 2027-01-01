@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Companion valid 1-model H100 NVL TP=2 stack fixture for Test B (--fragment export check).
+stack_name: single-nemochonk-2x-h100nvl
+sku: H100_NVL
+node_gpu_count: 2
+isolation_mode: hard
+jit_cache_root: /var/cache/cuda_box
+vms:
+  - vm_id: nemochonk_95b
+    name: NemoChonk-Nano 95B FP8-E4M3 (H100 NVL NVLink Pair [0,1] TP=2)
+    sla_tier: realtime
+    partition_mode: exclusive
+    gpu_indices: [0, 1]
+    numa_node: 0
+    http_port: 30001
+    master_port: 29501
+    tp_size: 2
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 16
+    mem_fraction_static: 0.54
+    min_kv_headroom_gib: 8.0
+    workload:
+      model_id: nemochonk-95b
+      hf_repo: mistralai/NemoChonk-Nano-95B-A7B-Preview
+      checkpoint_provenance: official
+      backbone_params_b: 95.2
+      weight_dtype: fp8_e4m3
+      kv_bytes_per_token: 131072
+      target_context_tokens: 65536

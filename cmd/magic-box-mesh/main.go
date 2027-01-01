@@ -129,7 +129,7 @@ func runVersion(args []string, stdout, stderr io.Writer) int {
 }
 
 func printGlobalUsage(w io.Writer) {
-	_, _ = io.WriteString(w, `magic-box-mesh — Multi-Vendor Bare-Metal AI Inference Mesh Router (Zero-K8s)
+	_, _ = io.WriteString(w, `magic-box-mesh: Multi-Vendor Bare-Metal AI Inference Mesh Router (Zero-K8s)
 
 Usage:
   magic-box-mesh <command> [flags] [arguments]

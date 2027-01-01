@@ -975,7 +975,8 @@ models:
 	})
 
 	t.Run("guard05_quantization_enforcement", func(t *testing.T) {
-		// nvfp4 on Hopper with require_native_quant=true -> ERROR; false -> WARN (DEGRADED_COMPUTE)
+		// nvfp4 on Hopper (sm_90a) with require_native_quant=true -> ERROR;
+		// false -> INFO (Marlin/Humming compatibility, strict-clean exit 0).
 		cfg := mustParseValid(t)
 		cfg.FabricDomains[0].InterconnectKind = "nvswitch_4"
 		cfg.Nodes[0].SKU = "H100_SXM"
@@ -992,8 +993,18 @@ models:
 		if err != nil {
 			t.Fatalf("Plan failed: %v", err)
 		}
-		if !rep.Feasible || !rep.HasWarnings || !rep.HasDegradedCompute {
-			t.Fatalf("expected Feasible=true, HasWarnings=true, HasDegradedCompute=true for SW nvfp4 on Hopper; got %+v", rep)
+		if !rep.Feasible || rep.HasWarnings || !hasViolation(rep.Violations, planner.GuardCode05, planner.SeverityInfo) {
+			t.Fatalf("expected Feasible=true, HasWarnings=false, SeverityInfo for Hopper sm_90a nvfp4 with require_native_quant=false; got %+v", rep)
+		}
+
+		// Non-native mxfp8 on Hopper with require_native_quant=false -> WARN (DEGRADED_COMPUTE).
+		cfg.Pools[0].WeightDType = planner.QuantMXFP8
+		repWarn, err := planner.Plan(cfg)
+		if err != nil {
+			t.Fatalf("Plan mxfp8 failed: %v", err)
+		}
+		if !repWarn.Feasible || !repWarn.HasWarnings || !repWarn.HasDegradedCompute {
+			t.Fatalf("expected Feasible=true, HasWarnings=true, HasDegradedCompute=true for SW mxfp8 on Hopper; got %+v", repWarn)
 		}
 
 		// nvfp4 on AMD -> unconditional ERROR even with require_native_quant=false!

@@ -210,6 +210,18 @@ func check02BindSecurity(cfg *planner.MeshConfig, mockProfile MockProfile, allow
 				))
 			}
 		}
+
+		// Fail-closed admin authentication guard whenever admin is non-loopback or elevated.
+		if adminClass.Class != planner.AddrClassLoopback || cfg.Network.AllowPrivateAdmin || cfg.Network.AllowPublicAdmin {
+			hasAdminAuth := cfg.Network.Auth != nil &&
+				(strings.TrimSpace(cfg.Network.Auth.AdminAPIKeyEnv) != "" || strings.TrimSpace(cfg.Network.Auth.AdminBearerEnv) != "")
+			if !hasAdminAuth {
+				failReasons = append(failReasons, fmt.Sprintf(
+					"non-loopback or elevated admin bind %q requires network.auth.admin_api_key_env or admin_bearer_env",
+					cfg.Network.ListenAdmin,
+				))
+			}
+		}
 	}
 
 	if len(failReasons) > 0 {
@@ -265,6 +277,22 @@ func check03NetworkPosture(cfg *planner.MeshConfig, mockProfile MockProfile) Doc
 					configIssues = append(configIssues, fmt.Sprintf(
 						"node %q tailscale_ip %q must reside within %s (Tailnet CGNAT %s)",
 						node.NodeID, node.TailscaleIP, tailnetCIDR, defaultTailnetCIDR,
+					))
+				}
+			}
+		} else if cfg.Network.Mode == planner.NetworkLoopbackMock {
+			for _, node := range cfg.Nodes {
+				rawIP := strings.TrimSpace(node.TailscaleIP)
+				if rawIP == "" {
+					continue
+				}
+				parsedIP, parseErr := netip.ParseAddr(rawIP)
+				isLoopback := parseErr == nil && planner.ClassifyIP(parsedIP.WithZone("").Unmap()) == planner.AddrClassLoopback
+				inCGNAT, cgnatErr := planner.IsIPInCIDR(rawIP, defaultTailnetCIDR)
+				if !isLoopback && (cgnatErr != nil || !inCGNAT) {
+					configIssues = append(configIssues, fmt.Sprintf(
+						"node %q tailscale_ip %q must be loopback (127.0.0.1 / ::1) or Tailnet CGNAT %s in loopback_mock mode",
+						node.NodeID, node.TailscaleIP, defaultTailnetCIDR,
 					))
 				}
 			}

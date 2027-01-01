@@ -1,0 +1,45 @@
+{
+  "timestamp_utc": "2027-01-01T15:37:05Z",
+  "gpu_hardware": "2x NVIDIA H100 NVL (95830 MiB/GPU, NV12 NVLink bridge, sm_90, driver 620.70.06)",
+  "host_ram": "1.0 TiB (400G tmpfs mounted at /mnt/ramdisk)",
+  "sglang_image": "lmsysorg/sglang:dev-cu13",
+  "sglang_image_muse_glimmer": "lmsysorg/sglang:dev-cu13-muse-glimmer-15",
+  "vllm_nemochonk_version": "0.1.dev1+g16916ca8d.precompiled (Mistral5-NemoChonk-Preview + humming-kernels 0.1.20)",
+  "overall_ready": true,
+  "ports": {
+    "30001": {
+      "model_id": "nemochonk-95b",
+      "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "tier": "tier1_fp8_mxfp4_vllm_humming",
+      "engine": "vllm",
+      "telemetry_adapter": "vllm_prometheus",
+      "gpu_devices": "0,1",
+      "tp_size": 2,
+      "gpu_memory_utilization": 0.48,
+      "notes": "sglang:dev-cu13 lacked Mistral 5 DSA index_rope_head_dim=0; sglang:mistral5 hit min_capability=100 without SGLANG_MISTRAL5_NANO_DENSE_BF16=1 and OOMed upcasting 512 MXFP4 experts to BF16 (92.22 GiB/GPU) under triton; Mistral official vLLM fork with humming-kernels 0.1.20 runs cleanly on Hopper sm_90 using 44483 MiB GPU0 + 43581 MiB GPU1."
+    },
+    "30002": {
+      "model_id": "qwen4-35b",
+      "repo": "RadixArk/Qwen4-35B-A3B-NVFP4",
+      "tier": "tier1_4bit_nvfp4_marlin_ple_pinned_ram",
+      "engine": "sglang",
+      "telemetry_adapter": "sglang_prometheus",
+      "gpu_devices": "0",
+      "tp_size": 1,
+      "mem_fraction_static": 0.78,
+      "ple_offload": "--ple-offload-embedding --ple-offload-backend pinned",
+      "notes": "Auto-selected ModelOpt NVFP4 MoE marlin + SM90 FlashInfer GDN + pinned RAM offload of 20.5B FP8 PLE table. SGLang multiplies mem-fraction-static against free VRAM (50.14 GiB), so 0.78 yields 39.1 GiB static and 87432 MiB/95830 MiB (91.2%) total GPU0 usage."
+    },
+    "30003": {
+      "model_id": "muse-glimmer-30b",
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+      "tier": "tier1_4bit_nvfp4_muse15",
+      "engine": "sglang",
+      "telemetry_adapter": "sglang_prometheus",
+      "gpu_devices": "1",
+      "tp_size": 1,
+      "mem_fraction_static": 0.72,
+      "notes": "Required lmsysorg/sglang:dev-cu13-muse-glimmer-15 for packed 4-bit embed_tokens (3328 vs 6656). Warm FlashInfer/DeepGEMM cache persisted in /mnt/ramdisk/jit_cache/port_30003/sglang. Total GPU1 usage: 90395 MiB/95830 MiB (94.3%)."
+    }
+  }
+}

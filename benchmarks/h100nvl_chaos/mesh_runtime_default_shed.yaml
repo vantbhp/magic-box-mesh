@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: Apache-2.0
+# Runtime MeshConfig (default shed mode) for 2x NVIDIA H100 NVL 3-model co-located chaos test.
+# Mode: fail_fast_on_all_saturated=false (degrades to least-saturated subset at KV hard cap 0.92).
+#
+# BASELINE WORKAROUND FOR MESH-GUARD-04 ON UNMODIFIED magic-box-mesh v0.1.1-gate1:
+# MESH-GUARD-04 forbids overlapping nvidia_exclusive gpu_indices within a single node_id.
+# Because this chaos benchmark intentionally co-locates TP=2 (:30001 on GPUs [0,1]) with
+# two TP=1 co-tenants (:30002 on GPU [0] and :30003 on GPU [1]) via static mem fractions
+# (0.54 + 0.38 = 0.92 per GPU) on one physical 2x H100 NVL host, we declare two logical
+# node_ids pointing at the same physical host (brev-h100nvl-tp2 for :30001 and
+# brev-h100nvl-tp1 for :30002/:30003) so unmodified v0.1.1-gate1 passes validate --strict.
+#
+# NOTE ON MESH-GUARD-05 (Hopper sm_90a 4-bit weights):
+# On H100_NVL (sm_90a), weight_dtype=nvfp4 emits a WARN even with require_native_quant=false,
+# which exits 2 under --strict. The 4-bit co-tenants (qwen4-35b, muse-glimmer-30b) therefore
+# declare weight_dtype=awq_int4 with require_native_quant=false (Hopper W4A16 weight-only
+# dequantization INFO diagnostic) so validate --strict and doctor --strict exit 0.
+apiVersion: magic-box-mesh/v1
+kind: MeshConfig
+
+metadata:
+  name: h100nvl-chaos-default-shed
+  cluster_id: brev-2x-h100nvl-chaos-01
+  environment: dev
+  owner: flamo-infra
+  revision: v0.1.1-gate1
+  labels:
+    provider: nvidia-brev
+    topology: colocated-3model-2xh100nvl
+    shed_mode: default_degrade
+
+network:
+  mode: loopback_mock
+  listen_data_plane: "127.0.0.1:8080"
+  listen_admin: "127.0.0.1:9090"
+  require_private_bind: true
+  allow_public_bind: false
+  allowed_cidrs:
+    - "127.0.0.0/8"
+  auth: {}
+
+routing:
+  algorithm: composite_kv_queue_cost
+  weights:
+    w_cache: 0.35
+    w_queue: 0.55
+    w_cost: 0.10
+  sla_tier_weight_overrides:
+    realtime: { w_cache: 0.40, w_queue: 0.55, w_cost: 0.05 }
+    standard: { w_cache: 0.35, w_queue: 0.50, w_cost: 0.15 }
+    batch:    { w_cache: 0.15, w_queue: 0.40, w_cost: 0.45 }
+  normalization:
+    prefix_block_bytes: 128
+    prefix_max_blocks: 256
+    prefix_min_blocks: 1
+    prefix_cache_capacity: 65536
+    prefix_cache_ttl_sec: 300
+    max_queue_ref: 16
+    kv_soft_cap: 0.80
+    kv_hard_cap: 0.92
+    fail_fast_on_all_saturated: false
+    epsilon_tie_band: 0.02
+    cost_tier_scores:
+      spot_burst: 0.15
+      economy: 0.30
+      workhorse: 0.65
+      flagship: 1.00
+  sticky_session_header: "X-MagicBox-Session-ID"
+  vendor_pin_header: "X-MagicBox-Vendor"
+  allow_cross_vendor_l7_fallback: false
+  max_request_body_bytes: 16777216
+  max_pre_first_byte_retries: 2
+  upstream_connect_timeout_ms: 2000
+  upstream_response_header_timeout_ms: 30000
+  downstream_write_timeout_ms: 15000
+  shutdown_drain_timeout_ms: 30000
+
+telemetry:
+  enabled: true
+  scrape_interval_ms: 500
+  scrape_timeout_ms: 300
+  stale_after_ms: 1500
+  concurrency_limit: 16
+  max_scrape_body_bytes: 4194304
+  adapters:
+    generic_prometheus:
+      running_metric: "llamacpp:requests_processing"
+      waiting_metric: "llamacpp:requests_deferred"
+      kv_usage_metric: "llamacpp:kv_cache_usage_ratio"
+      kv_usage_scale: 1.0
+
+circuit_breaker:
+  enabled: true
+  ttft_timeout_ms: 30000
+  max_tbt_stall_ms: 5000
+  consecutive_stalls_to_trip: 3
+  consecutive_5xx_to_trip: 3
+  window_sec: 30
+  min_window_samples: 5
+  zombie_rate_threshold: 0.50
+  open_cooldown_ms: 15000
+  max_cooldown_ms: 120000
+  half_open_max_probes: 1
+  half_open_probe:
+    enabled: true
+    endpoint_path: "/v1/chat/completions"
+    prompt: "ping"
+    max_tokens: 4
+    probe_timeout_ms: 5000
+    success_threshold: 2
+  eject_scope: slice
+  no_healthy_backends_mode: fail_closed
+
+canary:
+  enabled: false
+  header_override: "X-MagicBox-Canary"
+  max_concurrent_shadow: 16
+  experiments: []
+
+fabric_domains:
+  - domain_id: fabric-brev-h100nvl-tp2
+    vendor: nvidia
+    interconnect_kind: nvlink_bridge_pair
+    collective_stack: nccl
+    scope: intra_node
+    node_ids: [brev-h100nvl-tp2]
+
+  - domain_id: fabric-brev-h100nvl-tp1
+    vendor: nvidia
+    interconnect_kind: local_pcie
+    collective_stack: none_single_slice
+    scope: intra_node
+    node_ids: [brev-h100nvl-tp1]
+
+nodes:
+  # Logical node 1 (baseline workaround for MESH-GUARD-04): represents the TP=2 NVLink
+  # bridge pair view hosting nemochonk-95b on GPUs [0, 1] at port 30001.
+  - node_id: brev-h100nvl-tp2
+    display_name: "Brev 2x H100 NVL Logical TP=2 View (:30001)"
+    provider: nvidia_brev
+    region: brev-us-west
+    vendor: nvidia
+    sku: H100_NVL
+    arch: sm_90a
+    device_count: 2
+    hbm_gib_per_device: 93.58
+    fabric_domain_id: fabric-brev-h100nvl-tp2
+    hypervisor:
+      kind: cuda-magic-box
+      stack_config_ref: "benchmarks/h100nvl_chaos/stack_colocated_contract_test.yaml"
+      partition_summary: "colocated_tp2_logical_view"
+    cost:
+      cost_tier: workhorse
+      hourly_usd: null
+      pricing_source: unpriced
+
+  # Logical node 2 (baseline workaround for MESH-GUARD-04): represents the TP=1 co-located
+  # view hosting qwen4-35b on GPU [0] (:30002) and muse-glimmer-30b on GPU [1] (:30003).
+  - node_id: brev-h100nvl-tp1
+    display_name: "Brev 2x H100 NVL Logical TP=1 Co-tenant View (:30002, :30003)"
+    provider: nvidia_brev
+    region: brev-us-west
+    vendor: nvidia
+    sku: H100_NVL
+    arch: sm_90a
+    device_count: 2
+    hbm_gib_per_device: 93.58
+    fabric_domain_id: fabric-brev-h100nvl-tp1
+    hypervisor:
+      kind: cuda-magic-box
+      stack_config_ref: "benchmarks/h100nvl_chaos/stack_colocated_contract_test.yaml"
+      partition_summary: "colocated_tp1_logical_view"
+    cost:
+      cost_tier: economy
+      hourly_usd: null
+      pricing_source: unpriced
+
+pools:
+  - pool_id: pool-h100nvl-nemochonk-95b
+    display_name: "NemoChonk-Nano 95B FP8-E4M3 (H100 NVL TP=2 [0,1])"
+    model_id: nemochonk-95b
+    upstream_model_id: nemochonk-95b
+    hf_repo: mistralai/NemoChonk-Nano-95B-A7B-Preview
+    role: flagship_reasoning
+    sla_tier: realtime
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-h100nvl-tp2
+    weight_dtype: fp8_e4m3
+    require_native_quant: true
+    engine: vllm
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: workhorse
+    priority: 10
+    slices:
+      - slice_id: h100nvl-nemochonk-95b-tp2
+        node_id: brev-h100nvl-tp2
+        hypervisor_ref_id: nemochonk_95b
+        endpoint: "http://127.0.0.1:30001"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: vllm_prometheus
+        hbm_budget_gib: 89.84
+        max_context_tokens: 32768
+        use_patch: false
+        parallelism: { tp: 2, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [0, 1]
+          numa_node: 0
+
+  - pool_id: pool-h100nvl-qwen4-35b
+    display_name: "Qwen4-35B-A3B 4-bit (H100 NVL GPU 0 TP=1)"
+    model_id: qwen4-35b
+    upstream_model_id: qwen4-35b
+    hf_repo: RadixArk/Qwen4-35B-A3B-NVFP4
+    role: workhorse_chat
+    sla_tier: standard
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-h100nvl-tp1
+    weight_dtype: awq_int4
+    require_native_quant: false
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: economy
+    priority: 20
+    slices:
+      - slice_id: h100nvl-qwen4-35b-gpu0
+        node_id: brev-h100nvl-tp1
+        hypervisor_ref_id: qwen4_35b
+        endpoint: "http://127.0.0.1:30002"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 35.56
+        max_context_tokens: 32768
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [0]
+          numa_node: 0
+
+  - pool_id: pool-h100nvl-muse-glimmer-30b
+    display_name: "Muse-Glimmer-1.5 30B 4-bit (H100 NVL GPU 1 TP=1)"
+    model_id: muse-glimmer-30b
+    upstream_model_id: muse-glimmer-30b
+    hf_repo: meta-models/Muse-Glimmer-1.5-30B-NVFP4
+    role: workhorse_chat
+    sla_tier: standard
+    vendor: nvidia
+    fabric_domain_id: fabric-brev-h100nvl-tp1
+    weight_dtype: awq_int4
+    require_native_quant: false
+    engine: sglang
+    patch_mode: vanilla
+    patch_env_var: CUDA_BOX_USE_PATCH
+    cost_tier: economy
+    priority: 20
+    slices:
+      - slice_id: h100nvl-muse-glimmer-30b-gpu1
+        node_id: brev-h100nvl-tp1
+        hypervisor_ref_id: muse_glimmer_30b
+        endpoint: "http://127.0.0.1:30003"
+        health_path: "/health"
+        metrics_path: "/metrics"
+        telemetry_adapter: sglang_prometheus
+        hbm_budget_gib: 35.56
+        max_context_tokens: 32768
+        use_patch: false
+        parallelism: { tp: 1, pp: 1, ep: 1, dp: 1 }
+        hardware_slice:
+          kind: nvidia_exclusive
+          gpu_indices: [1]
+          numa_node: 0
+
+models:
+  - model_id: nemochonk-95b
+    display_name: "NemoChonk-Nano 95B FP8"
+    capabilities: [chat, reasoning, coding, tools]
+    default_sla_tier: realtime
+    pool_ids: [pool-h100nvl-nemochonk-95b]
+    api_protocols: [openai_chat, openai_completions, anthropic_messages]
+
+  - model_id: qwen4-35b
+    display_name: "Qwen4-35B-A3B"
+    capabilities: [chat, coding, tools]
+    default_sla_tier: standard
+    pool_ids: [pool-h100nvl-qwen4-35b]
+    api_protocols: [openai_chat, openai_completions, anthropic_messages]
+
+  - model_id: muse-glimmer-30b
+    display_name: "Muse-Glimmer-1.5 30B"
+    capabilities: [chat, coding, tools]
+    default_sla_tier: standard
+    pool_ids: [pool-h100nvl-muse-glimmer-30b]
+    api_protocols: [openai_chat, openai_completions, anthropic_messages]

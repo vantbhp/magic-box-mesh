@@ -33,3 +33,18 @@ tskey*
 .DS_Store
 .vscode/
 .idea/
+
+# Heavy raw benchmark telemetry (archived off-repo with SHA256SUMS.txt)
+benchmarks/**/artifacts/sglang_metrics.jsonl
+benchmarks/**/artifacts/mesh_state.jsonl
+benchmarks/**/artifacts/mesh_metrics.jsonl
+benchmarks/**/artifacts/requests_*.jsonl
+benchmarks/**/artifacts/events.jsonl
+benchmarks/**/artifacts/lm_eval/**/samples*.jsonl
+benchmarks/**/artifacts/lm_eval/**/raw_samples.jsonl
+benchmarks/**/artifacts/lm_eval/**/samples*_eval_results.json
+benchmarks/**/artifacts/*.log
+benchmarks/**/artifacts/*.err
+benchmarks/**/artifacts/*.pid
+benchmarks/**/artifacts/*.pids
+

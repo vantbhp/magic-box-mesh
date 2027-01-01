@@ -1,0 +1,51 @@
+{
+  "timestamp_utc": "2027-01-01T14:45:17Z",
+  "mesh_bin": "/home/nvidia/chaos_test/bin/magic-box-mesh",
+  "overall_contract_proof_passed": true,
+  "tests": {
+    "test_a_colocated_exclusive_rejection": {
+      "description": "cuda-box plan stack_colocated_contract_test.yaml --json (expects non-zero on overlapping EXCLUSIVE GPUs)",
+      "expected": "non_zero_exit_exclusive_overlap",
+      "exit_code": 1,
+      "passed": true,
+      "stdout": "",
+      "stderr": "Plan error: 1 validation error for HypervisorStackConfig\n  Value error, Overlapping EXCLUSIVE GPU index 0 between VMs nemochonk_95b and \nqwen4_35b. }, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.14/v/value_error\n"
+    },
+    "test_b_fragment_rejection": {
+      "description": "cuda-box export-mesh --fragment fed into magic-box-mesh validate --strict (expects rejection on schema_version / KnownFields)",
+      "expected": "export_0_and_validate_non_zero_schema_version",
+      "fragment_path": "/home/nvidia/chaos_test/benchmarks/h100nvl_chaos/artifacts/exported_single_fragment.yaml",
+      "export_exit_code": 0,
+      "validate_exit_code": 1,
+      "passed": true,
+      "export_stdout": "",
+      "export_stderr": "Exported mesh YAML: \n/home/nvidia/chaos_test/benchmarks/h100nvl_chaos/artifacts/exported_single_fragm\nent.yaml\n",
+      "validate_stdout": "{\n  \"schema_version\": \"magic-box-mesh/cli-v1\",\n  \"command\": \"validate\",\n  \"mesh_name\": \"\",\n  \"status\": \"FAIL\",\n  \"exit_code\": 1,\n  \"strict\": true,\n  \"timestamp_utc\": \"2027-01-01T14:45:16Z\",\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0,\n    \"infos\": 0\n  },\n  \"diagnostics\": [\n    {\n      \"code\": \"MESH-LOAD\",\n      \"severity\": \"ERROR\",\n      \"scope\": \"validate\",\n      \"message\": \"decode mesh configuration: yaml: unmarshal errors:\\n  line 3: field schema_version not found in type planner.MeshConfig\",\n      \"remediation\": \"Verify mesh.yaml path, UTF-8 YAML syntax, and magic-box-mesh/v1 schema fields\"\n    }\n  ]\n}\n",
+      "validate_stderr": ""
+    },
+    "test_c_standalone_roundtrip": {
+      "description": "cuda-box export-mesh standalone on paired_2x_h100nvl_tp2.yaml with --tailscale-ip 127.0.0.1 fed into magic-box-mesh validate --strict",
+      "expected": "export_0_and_validate_0",
+      "source_stack": "/home/nvidia/chaos_test/benchmarks/h100nvl_chaos/artifacts/paired_2x_h100nvl_tp2_copy.yaml",
+      "standalone_path": "/home/nvidia/chaos_test/benchmarks/h100nvl_chaos/artifacts/exported_paired_standalone.yaml",
+      "export_exit_code": 0,
+      "validate_exit_code": 0,
+      "passed": true,
+      "export_stdout": "",
+      "export_stderr": "Exported mesh YAML: \n/home/nvidia/chaos_test/benchmarks/h100nvl_chaos/artifacts/exported_paired_stand\nalone.yaml\n",
+      "validate_stdout": "{\n  \"schema_version\": \"magic-box-mesh/cli-v1\",\n  \"command\": \"validate\",\n  \"mesh_name\": \"paired-2x-h100nvl-tp2\",\n  \"status\": \"PASS\",\n  \"exit_code\": 0,\n  \"strict\": true,\n  \"timestamp_utc\": \"2027-01-01T14:45:17Z\",\n  \"summary\": {\n    \"errors\": 0,\n    \"warnings\": 0,\n    \"infos\": 0\n  },\n  \"diagnostics\": [],\n  \"data\": {\n    \"mesh_name\": \"paired-2x-h100nvl-tp2\",\n    \"cluster_id\": \"paired-2x-h100nvl-tp2-cluster\",\n    \"valid\": true,\n    \"node_count\": 1,\n    \"fabric_domain_count\": 1,\n    \"pool_count\": 1,\n    \"slice_count\": 1,\n    \"model_count\": 1,\n    \"violations\": []\n  }\n}\n",
+      "validate_stderr": ""
+    },
+    "test_d_runtime_mesh_strict": {
+      "description": "magic-box-mesh validate --strict on mesh_runtime.yaml and mesh_runtime_default_shed.yaml",
+      "expected": "both_exit_0",
+      "mesh_runtime_exit_code": 0,
+      "mesh_runtime_default_shed_exit_code": 0,
+      "passed": true,
+      "mesh_runtime_stdout": "{\n  \"schema_version\": \"magic-box-mesh/cli-v1\",\n  \"command\": \"validate\",\n  \"mesh_name\": \"h100nvl-chaos-runtime\",\n  \"status\": \"PASS\",\n  \"exit_code\": 0,\n  \"strict\": true,\n  \"timestamp_utc\": \"2027-01-01T14:45:17Z\",\n  \"summary\": {\n    \"errors\": 0,\n    \"warnings\": 0,\n    \"infos\": 2\n  },\n  \"diagnostics\": [\n    {\n      \"code\": \"MESH-GUARD-05\",\n      \"severity\": \"INFO\",\n      \"scope\": \"pool:pool-h100nvl-muse-glimmer-30b\",\n      \"message\": \"awq_int4 weight-only dequantization active on Hopper H100_NVL\",\n      \"remediation\": \"Keep require_native_quant: false for AWQ INT4 models\"\n    },\n    {\n      \"code\": \"MESH-GUARD-05\",\n      \"severity\": \"INFO\",\n      \"scope\": \"pool:pool-h100nvl-qwen4-35b\",\n      \"message\": \"awq_int4 weight-only dequantization active on Hopper H100_NVL\",\n      \"remediation\": \"Keep require_native_quant: false for AWQ INT4 models\"\n    }\n  ],\n  \"data\": {\n    \"mesh_name\": \"h100nvl-chaos-runtime\",\n    \"cluster_id\": \"brev-2x-h100nvl-chaos-01\",\n    \"valid\": true,\n    \"node_count\": 2,\n    \"fabric_domain_count\": 2,\n    \"pool_count\": 3,\n    \"slice_count\": 3,\n    \"model_count\": 3,\n    \"violations\": [\n      {\n        \"code\": \"MESH-GUARD-05\",\n        \"severity\": \"INFO\",\n        \"scope\": \"pool:pool-h100nvl-muse-glimmer-30b\",\n        \"message\": \"awq_int4 weight-only dequantization active on Hopper H100_NVL\",\n        \"remediation\": \"Keep require_native_quant: false for AWQ INT4 models\"\n      },\n      {\n        \"code\": \"MESH-GUARD-05\",\n        \"severity\": \"INFO\",\n        \"scope\": \"pool:pool-h100nvl-qwen4-35b\",\n        \"message\": \"awq_int4 weight-only dequantization active on Hopper H100_NVL\",\n        \"remediation\": \"Keep require_native_quant: false for AWQ INT4 models\"\n      }\n    ]\n  }\n}\n",
+      "mesh_runtime_stderr": "",
+      "mesh_runtime_default_shed_stdout": "{\n  \"schema_version\": \"magic-box-mesh/cli-v1\",\n  \"command\": \"validate\",\n  \"mesh_name\": \"h100nvl-chaos-default-shed\",\n  \"status\": \"PASS\",\n  \"exit_code\": 0,\n  \"strict\": true,\n  \"timestamp_utc\": \"2027-01-01T14:45:17Z\",\n  \"summary\": {\n    \"errors\": 0,\n    \"warnings\": 0,\n    \"infos\": 2\n  },\n  \"diagnostics\": [\n    {\n      \"code\": \"MESH-GUARD-05\",\n      \"severity\": \"INFO\",\n      \"scope\": \"pool:pool-h100nvl-muse-glimmer-30b\",\n      \"message\": \"awq_int4 weight-only dequantization active on Hopper H100_NVL\",\n      \"remediation\": \"Keep require_native_quant: false for AWQ INT4 models\"\n    },\n    {\n      \"code\": \"MESH-GUARD-05\",\n      \"severity\": \"INFO\",\n      \"scope\": \"pool:pool-h100nvl-qwen4-35b\",\n      \"message\": \"awq_int4 weight-only dequantization active on Hopper H100_NVL\",\n      \"remediation\": \"Keep require_native_quant: false for AWQ INT4 models\"\n    }\n  ],\n  \"data\": {\n    \"mesh_name\": \"h100nvl-chaos-default-shed\",\n    \"cluster_id\": \"brev-2x-h100nvl-chaos-01\",\n    \"valid\": true,\n    \"node_count\": 2,\n    \"fabric_domain_count\": 2,\n    \"pool_count\": 3,\n    \"slice_count\": 3,\n    \"model_count\": 3,\n    \"violations\": [\n      {\n        \"code\": \"MESH-GUARD-05\",\n        \"severity\": \"INFO\",\n        \"scope\": \"pool:pool-h100nvl-muse-glimmer-30b\",\n        \"message\": \"awq_int4 weight-only dequantization active on Hopper H100_NVL\",\n        \"remediation\": \"Keep require_native_quant: false for AWQ INT4 models\"\n      },\n      {\n        \"code\": \"MESH-GUARD-05\",\n        \"severity\": \"INFO\",\n        \"scope\": \"pool:pool-h100nvl-qwen4-35b\",\n        \"message\": \"awq_int4 weight-only dequantization active on Hopper H100_NVL\",\n        \"remediation\": \"Keep require_native_quant: false for AWQ INT4 models\"\n      }\n    ]\n  }\n}\n",
+      "mesh_runtime_default_shed_stderr": ""
+    }
+  }
+}

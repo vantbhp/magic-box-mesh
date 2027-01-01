@@ -1,0 +1,18 @@
+{
+  "model_name": "nemochonk-95b",
+  "timestamp_utc": "2027-01-01T16:59:06Z",
+  "results": {
+    "humaneval_plus": {
+      "humaneval_base_pass@1,none": 0.89,
+      "humaneval_plus_pass@1,none": 0.848
+    }
+  },
+  "meta": {
+    "n_samples": 164,
+    "ok_200": 164,
+    "truncated_length": 45,
+    "retries_503": 0,
+    "duration_s": 101.76,
+    "eval_rc": 0
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "schema_version": "magic-box-mesh/cli-v1",
+  "command": "doctor",
+  "mesh_name": "h100nvl-chaos-runtime",
+  "status": "PASS",
+  "exit_code": 0,
+  "strict": true,
+  "timestamp_utc": "2027-01-01T15:37:36Z",
+  "summary": {
+    "errors": 0,
+    "warnings": 0,
+    "infos": 0
+  },
+  "diagnostics": [],
+  "data": {
+    "mode": "live",
+    "mesh_name": "h100nvl-chaos-runtime",
+    "overall_status": "PASS",
+    "generated_at": "2027-01-01T15:37:36.20142579Z",
+    "checks": [
+      {
+        "check_id": "MESH-DOC-01",
+        "name": "Config & Physical Mesh Guards",
+        "status": "PASS",
+        "detail": "all MESH-GUARD-01..10 physical and schema guards passed (2 node(s), 3 pool(s), 3 slice(s), 2 info)"
+      },
+      {
+        "check_id": "MESH-DOC-02",
+        "name": "Data-Plane & Admin-Plane Bind Security",
+        "status": "PASS",
+        "detail": "data plane 127.0.0.1:8080 (loopback) and admin plane 127.0.0.1:9090 (loopback) are isolated on compliant private/loopback sockets"
+      },
+      {
+        "check_id": "MESH-DOC-03",
+        "name": "Tailscale / Private Network Posture",
+        "status": "PASS",
+        "detail": "loopback_mock mode verified with active loopback interface (127.0.0.1, ::1) and compliant allowed_cidrs"
+      },
+      {
+        "check_id": "MESH-DOC-04",
+        "name": "Auth & Secret Hygiene",
+        "status": "PASS",
+        "detail": "zero inline credentials detected; no runtime auth environment variables configured"
+      },
+      {
+        "check_id": "MESH-DOC-05",
+        "name": "File Descriptor Limit (RLIMIT_NOFILE)",
+        "status": "PASS",
+        "detail": "soft RLIMIT_NOFILE is 65536 (hard 65536), meets recommended >= 4096"
+      },
+      {
+        "check_id": "MESH-DOC-06",
+        "name": "Upstream Slice Health Probes",
+        "status": "PASS",
+        "detail": "all 3/3 upstream slice health probes returned HTTP 2xx with zero redirects"
+      },
+      {
+        "check_id": "MESH-DOC-07",
+        "name": "Upstream Prometheus /metrics Scrapeability",
+        "status": "PASS",
+        "detail": "all 3/3 upstream Prometheus /metrics endpoints are scrapeable with matched queue/KV series and zero redirects"
+      },
+      {
+        "check_id": "MESH-DOC-08",
+        "name": "Canary & Surgical Patch Readiness",
+        "status": "PASS",
+        "detail": "USE_PATCH provenance consistent across 3 pool(s) (0 surgical, 3 vanilla); no active canary experiments"
+      }
+    ]
+  }
+}

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,23 +24,29 @@ import (
 )
 
 const (
-	defaultConsecutiveStalls = 3
-	defaultConsecutive5xx    = 3
-	defaultWindowSec         = 30
-	defaultMinWindowSamples  = 5
-	defaultZombieRateThresh  = 0.50
-	defaultOpenCooldown      = 15 * time.Second
-	defaultMaxCooldown       = 120 * time.Second
-	defaultHalfOpenMaxProbes = 1
-	defaultProbeEndpointPath = "/v1/chat/completions"
-	defaultProbePrompt       = "ping"
-	defaultProbeMaxTokens    = 4
-	defaultProbeTimeout      = 5 * time.Second
-	defaultSuccessThreshold  = 2
-	minProbeInterval         = 50 * time.Millisecond
-	maxProbeInterval         = 1 * time.Second
-	minProbeLeaseTTL         = 1 * time.Second
-	maxProbeRespBytes        = 64 * 1024
+	defaultConsecutiveStalls  = 3
+	defaultConsecutive5xx     = 3
+	defaultWindowSec          = 30
+	defaultMinWindowSamples   = 5
+	defaultZombieRateThresh   = 0.50
+	defaultOpenCooldown       = 15 * time.Second
+	defaultMaxCooldown        = 60 * time.Second
+	defaultHalfOpenMaxProbes  = 1
+	defaultProbeEndpointPath  = "/v1/chat/completions"
+	defaultProbePrompt        = "ping"
+	defaultProbeMaxTokens     = 4
+	defaultProbeTimeout       = 5 * time.Second
+	defaultSuccessThreshold   = 2
+	defaultSlowBurnMinSamples = 5
+	slowBurnEWMAAlpha         = 0.25
+	slowBurnBaselineAlpha     = 0.02
+	slowBurnBaselineDownAlpha = 0.05
+	fastReprobeLead           = 1 * time.Second
+	fastReprobeAntiFlapFloor  = 5 * time.Second
+	minProbeInterval          = 50 * time.Millisecond
+	maxProbeInterval          = 500 * time.Millisecond
+	minProbeLeaseTTL          = 1 * time.Second
+	maxProbeRespBytes         = 64 * 1024
 )
 
 var _ BreakerController = (*FSMManager)(nil)
@@ -58,20 +65,28 @@ type windowBucket struct {
 }
 
 type sliceBreaker struct {
-	sliceID            string
-	state              State
-	consecutiveZombies int
-	consecutive5xx     int
-	tripCount          int // Monotonic cumulative trips (never reset for Prometheus counter contract)
-	consecutiveTrips   int // Backoff counter (reset on CLOSED recovery or Reset)
-	halfOpenSuccesses  int
-	lastTripReason     string
-	lastTransitionAt   time.Time
-	openUntil          time.Time
-	buckets            []windowBucket
-	activeLeases       map[uint64]time.Time
-	lastTelemetry      TelemetrySample
-	hasTelemetry       bool
+	sliceID                   string
+	state                     State
+	degraded                  bool
+	ewmaTTFTMs                float64
+	baselineTTFTMs            float64
+	slowBurnSamples           int
+	consecutiveZombies        int
+	consecutive5xx            int
+	tripCount                 int // Monotonic cumulative trips (never reset for Prometheus counter contract)
+	consecutiveTrips          int // Backoff counter (reset on CLOSED recovery or Reset)
+	halfOpenSuccesses         int
+	consecutiveHealthyScrapes int
+	consecutiveFailedScrapes  int
+	lastHalfOpenFailureAt     time.Time
+	lastTelemetrySeq          uint64
+	lastTripReason            string
+	lastTransitionAt          time.Time
+	openUntil                 time.Time
+	buckets                   []windowBucket
+	activeLeases              map[uint64]time.Time
+	lastTelemetry             TelemetrySample
+	hasTelemetry              bool
 }
 
 func (s *sliceBreaker) pruneExpiredLeases(now time.Time) {
@@ -134,6 +149,11 @@ type FSMManager struct {
 	windowSec               int
 	minWindowSamples        int
 	zombieRateThreshold     float64
+	windowZombieCountToTrip int
+	slowBurnTTFTRatio       float64
+	slowBurnTTFTMs          float64
+	slowBurnMinSamples      int
+	slowBurnTripOnDegraded  bool
 	openCooldown            time.Duration
 	maxCooldown             time.Duration
 	halfOpenMaxProbes       int
@@ -204,6 +224,22 @@ func NewManager(cfg planner.CircuitBreakerConfig, sliceIDs []string, opts ...Opt
 		zombieRate = defaultZombieRateThresh
 	} else if zombieRate > 1.0 {
 		zombieRate = 1.0
+	}
+	windowZombieCount := cfg.WindowZombieCountToTrip
+	if windowZombieCount < 0 {
+		windowZombieCount = 0
+	}
+	slowBurnRatio := cfg.SlowBurnTTFTRatio
+	if math.IsNaN(slowBurnRatio) || math.IsInf(slowBurnRatio, 0) || slowBurnRatio < 1.0 {
+		slowBurnRatio = 0
+	}
+	slowBurnMs := cfg.SlowBurnTTFTMs
+	if math.IsNaN(slowBurnMs) || math.IsInf(slowBurnMs, 0) || slowBurnMs <= 0 {
+		slowBurnMs = 0
+	}
+	slowBurnMin := cfg.SlowBurnMinSamples
+	if slowBurnMin <= 0 {
+		slowBurnMin = defaultSlowBurnMinSamples
 	}
 
 	openCooldown := time.Duration(cfg.OpenCooldownMs) * time.Millisecond
@@ -276,6 +312,11 @@ func NewManager(cfg planner.CircuitBreakerConfig, sliceIDs []string, opts ...Opt
 		windowSec:               windowSec,
 		minWindowSamples:        minWindowSamples,
 		zombieRateThreshold:     zombieRate,
+		windowZombieCountToTrip: windowZombieCount,
+		slowBurnTTFTRatio:       slowBurnRatio,
+		slowBurnTTFTMs:          slowBurnMs,
+		slowBurnMinSamples:      slowBurnMin,
+		slowBurnTripOnDegraded:  cfg.SlowBurnTripOnDegraded,
 		openCooldown:            openCooldown,
 		maxCooldown:             maxCooldown,
 		halfOpenMaxProbes:       halfOpenMax,
@@ -468,14 +509,24 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 			s.consecutiveZombies = 0
 			s.consecutive5xx = 0
 			s.recordWindow(now, false)
+			if m.updateSlowBurnLocked(s, outcome.TTFTMs) && m.slowBurnTripOnDegraded {
+				recordTrips("slow_burn_ttft_degraded")
+			}
 		case StateHalfOpen:
 			s.consecutiveZombies = 0
 			s.consecutive5xx = 0
 			s.halfOpenSuccesses++
 			if s.halfOpenSuccesses >= m.successThreshold {
 				s.state = StateClosed
+				s.degraded = false
+				s.ewmaTTFTMs = 0
+				s.baselineTTFTMs = 0
+				s.slowBurnSamples = 0
 				s.consecutiveTrips = 0
 				s.halfOpenSuccesses = 0
+				s.consecutiveHealthyScrapes = 0
+				s.consecutiveFailedScrapes = 0
+				s.lastHalfOpenFailureAt = time.Time{}
 				s.lastTripReason = ""
 				s.openUntil = time.Time{}
 				s.lastTransitionAt = now
@@ -495,10 +546,13 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 			switch {
 			case s.consecutiveZombies >= m.consecutiveStallsToTrip:
 				recordTrips(fmt.Sprintf("consecutive_%s:%d", outcome.Kind, s.consecutiveZombies))
+			case m.windowZombieCountToTrip > 0 && winZombies >= m.windowZombieCountToTrip:
+				recordTrips(fmt.Sprintf("window_tbt_zombie:%d", winZombies))
 			case winOutcomes >= m.minWindowSamples && float64(winZombies)/float64(winOutcomes) >= m.zombieRateThreshold:
 				recordTrips(fmt.Sprintf("window_zombie_rate:%d/%d", winZombies, winOutcomes))
 			}
 		case StateHalfOpen:
+			s.lastHalfOpenFailureAt = now
 			recordTrips(fmt.Sprintf("half_open_%s", outcome.Kind))
 		case StateOpen, StateDraining:
 			// Already isolated.
@@ -512,6 +566,7 @@ func (m *FSMManager) RecordOutcome(sliceID string, outcome RequestOutcome) {
 				recordTrips(fmt.Sprintf("consecutive_%s:%d", outcome.Kind, s.consecutive5xx))
 			}
 		case StateHalfOpen:
+			s.lastHalfOpenFailureAt = now
 			recordTrips(fmt.Sprintf("half_open_%s", outcome.Kind))
 		case StateOpen, StateDraining:
 			// Already isolated.
@@ -532,6 +587,47 @@ type scopeTrip struct {
 	reason  string
 }
 
+func (m *FSMManager) updateSlowBurnLocked(s *sliceBreaker, ttftMs float64) bool {
+	if ttftMs <= 0 || math.IsNaN(ttftMs) || math.IsInf(ttftMs, 0) {
+		return false
+	}
+
+	s.slowBurnSamples++
+	if s.slowBurnSamples == 1 || s.ewmaTTFTMs <= 0 {
+		s.ewmaTTFTMs = ttftMs
+		s.baselineTTFTMs = ttftMs
+	} else {
+		s.ewmaTTFTMs = slowBurnEWMAAlpha*ttftMs + (1.0-slowBurnEWMAAlpha)*s.ewmaTTFTMs
+		if s.slowBurnSamples <= m.slowBurnMinSamples {
+			s.baselineTTFTMs = ((s.baselineTTFTMs * float64(s.slowBurnSamples-1)) + ttftMs) / float64(s.slowBurnSamples)
+		} else if !s.degraded {
+			if ttftMs < s.baselineTTFTMs {
+				s.baselineTTFTMs = slowBurnBaselineDownAlpha*ttftMs + (1.0-slowBurnBaselineDownAlpha)*s.baselineTTFTMs
+			} else if ttftMs <= s.baselineTTFTMs*1.5 {
+				s.baselineTTFTMs = slowBurnBaselineAlpha*ttftMs + (1.0-slowBurnBaselineAlpha)*s.baselineTTFTMs
+			}
+		}
+	}
+
+	if m.slowBurnTTFTMs <= 0 && m.slowBurnTTFTRatio <= 0 {
+		s.degraded = false
+		return false
+	}
+	if s.slowBurnSamples < m.slowBurnMinSamples {
+		return false
+	}
+
+	breached := false
+	if m.slowBurnTTFTMs > 0 && s.ewmaTTFTMs >= m.slowBurnTTFTMs {
+		breached = true
+	}
+	if m.slowBurnTTFTRatio > 0 && s.baselineTTFTMs > 0 && (s.ewmaTTFTMs/s.baselineTTFTMs) >= m.slowBurnTTFTRatio {
+		breached = true
+	}
+	s.degraded = breached
+	return breached
+}
+
 func (m *FSMManager) tripOpenLocked(s *sliceBreaker, now time.Time, reason string) {
 	s.tripCount++
 	s.consecutiveTrips++
@@ -541,6 +637,8 @@ func (m *FSMManager) tripOpenLocked(s *sliceBreaker, now time.Time, reason strin
 	s.lastTransitionAt = now
 	s.lastTripReason = reason
 	s.halfOpenSuccesses = 0
+	s.consecutiveHealthyScrapes = 0
+	s.consecutiveFailedScrapes = 0
 	clear(s.activeLeases)
 }
 
@@ -617,18 +715,113 @@ func (m *FSMManager) computeCooldown(tripCount int) time.Duration {
 	return cooldown
 }
 
-// ObserveTelemetry records out-of-band telemetry metadata for sliceID without
-// spuriously tripping the circuit breaker on missing /metrics endpoints.
+// ObserveTelemetry records out-of-band telemetry metadata for sliceID, applies
+// health-assisted fast re-probe on consecutive healthy scrapes while OPEN, and
+// accelerates SIGSTOP/freeze detection when consecutive scrape failures coincide
+// with active in-flight requests or recent stream stalls.
 func (m *FSMManager) ObserveTelemetry(sliceID string, sample TelemetrySample) {
+	var (
+		trips    []scopeTrip
+		onTripFn func(string, string)
+	)
+
 	m.mu.Lock()
 	if s, ok := m.slices[sliceID]; ok {
-		if sample.ObservedAt.IsZero() {
-			sample.ObservedAt = m.now()
+		if sample.ScrapeSeq > 0 && sample.ScrapeSeq <= s.lastTelemetrySeq {
+			m.mu.Unlock()
+			return
+		}
+		if sample.ScrapeSeq > 0 {
+			s.lastTelemetrySeq = sample.ScrapeSeq
+		}
+		now := sample.ObservedAt
+		if now.IsZero() {
+			now = m.now()
+			sample.ObservedAt = now
 		}
 		s.lastTelemetry = sample
 		s.hasTelemetry = true
+
+		trips = m.applyScrapeHealthLocked(s, now, sample.ScrapeOK, sample.ActiveInFlight)
+		if len(trips) > 0 {
+			onTripFn = m.onTrip
+		}
 	}
 	m.mu.Unlock()
+
+	if onTripFn != nil {
+		for _, tr := range trips {
+			onTripFn(tr.sliceID, tr.reason)
+		}
+	}
+}
+
+// NotifyScrapeHealth feeds a health/telemetry scrape outcome directly into the FSM:
+//   - While OPEN, >= 2 consecutive healthy scrapes pull openUntil forward to now+1s
+//     (respecting a 5s anti-flap floor since the most recent HALF_OPEN probe failure),
+//     preserving OPEN -> HALF_OPEN single-flight synthetic probing with zero thundering herd.
+//   - While CLOSED, >= 2 consecutive unhealthy scrapes combined with a recent stream stall
+//     accelerate tripping CLOSED -> OPEN (scrape_and_stream_stall).
+func (m *FSMManager) NotifyScrapeHealth(sliceID string, healthy bool) {
+	var (
+		trips    []scopeTrip
+		onTripFn func(string, string)
+	)
+
+	m.mu.Lock()
+	if s, ok := m.slices[sliceID]; ok {
+		now := m.now()
+		trips = m.applyScrapeHealthLocked(s, now, healthy, 0)
+		if len(trips) > 0 {
+			onTripFn = m.onTrip
+		}
+	}
+	m.mu.Unlock()
+
+	if onTripFn != nil {
+		for _, tr := range trips {
+			onTripFn(tr.sliceID, tr.reason)
+		}
+	}
+}
+
+func (m *FSMManager) applyScrapeHealthLocked(
+	s *sliceBreaker,
+	now time.Time,
+	healthy bool,
+	activeInFlight int64,
+) []scopeTrip {
+	if healthy {
+		s.consecutiveFailedScrapes = 0
+		if s.state == StateOpen {
+			s.consecutiveHealthyScrapes++
+			if s.consecutiveHealthyScrapes >= 2 {
+				target := now.Add(fastReprobeLead)
+				if !s.lastHalfOpenFailureAt.IsZero() {
+					floor := s.lastHalfOpenFailureAt.Add(fastReprobeAntiFlapFloor)
+					if target.Before(floor) {
+						target = floor
+					}
+				}
+				if target.Before(s.openUntil) {
+					s.openUntil = target
+				}
+			}
+		} else {
+			s.consecutiveHealthyScrapes = 0
+		}
+		return nil
+	}
+
+	s.consecutiveHealthyScrapes = 0
+	s.consecutiveFailedScrapes++
+	if m.enabled && s.state == StateClosed && s.consecutiveFailedScrapes >= 2 {
+		winZombies, _ := s.windowTotals(now)
+		if activeInFlight > 0 || winZombies >= 1 {
+			return m.tripOpenWithScopeLocked(s, now, "scrape_and_stream_stall")
+		}
+	}
+	return nil
 }
 
 // LastTelemetry returns the most recent telemetry sample observed for sliceID.
@@ -733,6 +926,33 @@ func (m *FSMManager) SyncSlices(
 	if scope := strings.ToLower(strings.TrimSpace(cfg.EjectScope)); scope == "slice" || scope == "gpu" || scope == "node" {
 		m.ejectScope = scope
 	}
+	if cfg.WindowZombieCountToTrip >= 0 {
+		m.windowZombieCountToTrip = cfg.WindowZombieCountToTrip
+	}
+	if !math.IsNaN(cfg.SlowBurnTTFTRatio) && !math.IsInf(cfg.SlowBurnTTFTRatio, 0) {
+		if cfg.SlowBurnTTFTRatio >= 1.0 {
+			m.slowBurnTTFTRatio = cfg.SlowBurnTTFTRatio
+		} else {
+			m.slowBurnTTFTRatio = 0
+		}
+	}
+	if !math.IsNaN(cfg.SlowBurnTTFTMs) && !math.IsInf(cfg.SlowBurnTTFTMs, 0) && cfg.SlowBurnTTFTMs >= 0 {
+		m.slowBurnTTFTMs = cfg.SlowBurnTTFTMs
+	}
+	if cfg.SlowBurnMinSamples > 0 {
+		m.slowBurnMinSamples = cfg.SlowBurnMinSamples
+	}
+	m.slowBurnTripOnDegraded = cfg.SlowBurnTripOnDegraded
+	if cfg.OpenCooldownMs > 0 {
+		m.openCooldown = time.Duration(cfg.OpenCooldownMs) * time.Millisecond
+	}
+	if cfg.MaxCooldownMs > 0 {
+		mc := time.Duration(cfg.MaxCooldownMs) * time.Millisecond
+		if mc < m.openCooldown {
+			mc = m.openCooldown
+		}
+		m.maxCooldown = mc
+	}
 	for _, id := range sliceIDs {
 		if id == "" {
 			continue
@@ -828,10 +1048,17 @@ func (m *FSMManager) Reset(sliceID string) error {
 		return fmt.Errorf("%w: %s", ErrUnknownSlice, sliceID)
 	}
 	s.state = StateClosed
+	s.degraded = false
+	s.ewmaTTFTMs = 0
+	s.baselineTTFTMs = 0
+	s.slowBurnSamples = 0
 	s.consecutiveZombies = 0
 	s.consecutive5xx = 0
 	s.consecutiveTrips = 0
 	s.halfOpenSuccesses = 0
+	s.consecutiveHealthyScrapes = 0
+	s.consecutiveFailedScrapes = 0
+	s.lastHalfOpenFailureAt = time.Time{}
 	s.lastTripReason = ""
 	s.openUntil = time.Time{}
 	s.lastTransitionAt = m.now()
@@ -872,6 +1099,10 @@ func (m *FSMManager) snapshotSliceLocked(s *sliceBreaker, now time.Time) SliceBr
 	return SliceBreakerStatus{
 		SliceID:            s.sliceID,
 		State:              s.state,
+		Degraded:           s.degraded,
+		EWMATTFTMs:         s.ewmaTTFTMs,
+		BaselineTTFTMs:     s.baselineTTFTMs,
+		SlowBurnSamples:    s.slowBurnSamples,
 		ConsecutiveZombies: s.consecutiveZombies,
 		Consecutive5xx:     s.consecutive5xx,
 		WindowZombies:      winZombies,

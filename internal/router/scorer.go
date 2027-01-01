@@ -8,20 +8,24 @@ import (
 	"slices"
 	"time"
 
+	"github.com/vantbhp/magic-box-mesh/internal/breaker"
 	"github.com/vantbhp/magic-box-mesh/internal/planner"
 	"github.com/vantbhp/magic-box-mesh/internal/telemetry"
 )
 
 const (
-	defaultWCache      = 0.35
-	defaultWQueue      = 0.55
-	defaultWCost       = 0.10
-	defaultKVSoftCap   = 0.80
-	defaultKVHardCap   = 0.95
-	defaultMaxQueueRef = 16
-	defaultEpsilonBand = 0.02
-	costSpanEpsilon    = 1e-9
-	kvFallbackTieEps   = 1e-6
+	defaultWCache           = 0.35
+	defaultWQueue           = 0.55
+	defaultWCost            = 0.10
+	defaultKVSoftCap        = 0.80
+	defaultKVHardCap        = 0.95
+	defaultMaxQueueRef      = 16
+	defaultEpsilonBand      = 0.02
+	defaultLatencyRefTTFTMs = 1000.0
+	defaultLatencyRefTBTMs  = 50.0
+	degradedSoftPenalty     = 0.50
+	costSpanEpsilon         = 1e-9
+	kvFallbackTieEps        = 1e-6
 )
 
 var defaultCostTierScores = map[planner.CostTier]float64{
@@ -34,16 +38,29 @@ var defaultCostTierScores = map[planner.CostTier]float64{
 type candidateTelemetry struct {
 	cand           Candidate
 	effectiveQueue float64
+	scrapedWaiting float64
 	kvUsage        float64
 	hasKV          bool
+	observedTTFTMs float64
+	observedTBTMs  float64
+	degraded       bool
+	queueSoftCap   int
+	queueHardCap   int
 	saturated      bool
+	rejectReason   string
+	satRatio       float64
+}
+
+type scoreEvaluation struct {
+	scored    []ScoredCandidate
+	saturated []ScoredCandidate
 }
 
 // ScoreCandidates evaluates the composite routing score:
 //
-//	Score(r, n) = w_cache*PrefixMatch(r, n) - w_queue*NormQueueDepth(n) - w_cost*NormCostTier(n)
+//	Score(r, n) = w_cache*PrefixMatch(r, n) - w_queue*NormQueueDepth(n) - w_cost*NormCostTier(n) - w_latency*NormLatency(n)
 //
-// with delta-reconciled EffectiveQueue, KV soft ramp + hard-cap admission gating,
+// with delta-reconciled EffectiveQueue, KV and queue soft ramp + hard-cap admission gating,
 // pool-relative NormCostTier, and strict NaN/±Inf immunity (TRAP-04, TRAP-11).
 func ScoreCandidates(
 	candidates []Candidate,
@@ -53,14 +70,28 @@ func ScoreCandidates(
 	norm planner.NormalizationConfig,
 	now time.Time,
 ) []ScoredCandidate {
+	eval := scoreCandidatesDetailed(candidates, prefixScores, metrics, nil, weights, norm, now)
+	return eval.scored
+}
+
+func scoreCandidatesDetailed(
+	candidates []Candidate,
+	prefixScores map[string]float64,
+	metrics telemetry.MetricsStore,
+	breakers breaker.BreakerController,
+	weights planner.ScoreWeights,
+	norm planner.NormalizationConfig,
+	now time.Time,
+) scoreEvaluation {
 	if len(candidates) == 0 {
-		return nil
+		return scoreEvaluation{}
 	}
 
 	wCache := sanitizeNonNegFloat(weights.WCache, 0)
 	wQueue := sanitizeNonNegFloat(weights.WQueue, 0)
 	wCost := sanitizeNonNegFloat(weights.WCost, 0)
-	if wCache == 0 && wQueue == 0 && wCost == 0 {
+	wLatency := sanitizeNonNegFloat(weights.WLatency, 0)
+	if wCache == 0 && wQueue == 0 && wCost == 0 && wLatency == 0 {
 		wCache = defaultWCache
 		wQueue = defaultWQueue
 		wCost = defaultWCost
@@ -84,8 +115,18 @@ func ScoreCandidates(
 		maxQueueDefault = defaultMaxQueueRef
 	}
 
+	refTTFT := norm.LatencyRefTTFTMs
+	if !isFinite(refTTFT) || refTTFT <= 0 {
+		refTTFT = defaultLatencyRefTTFTMs
+	}
+	refTBT := norm.LatencyRefTBTMs
+	if !isFinite(refTBT) || refTBT <= 0 {
+		refTBT = defaultLatencyRefTBTMs
+	}
+
 	allTelemetry := make([]candidateTelemetry, 0, len(candidates))
 	eligible := make([]candidateTelemetry, 0, len(candidates))
+	saturatedList := make([]candidateTelemetry, 0)
 
 	for _, cand := range candidates {
 		sliceID := cand.Slice.SliceID
@@ -111,9 +152,10 @@ func ScoreCandidates(
 		}
 
 		effectiveQueue := localInFlight
+		scrapedWaiting := 0.0
 		if fresh {
 			scrapedRunning := sanitizeNonNegFloat(snap.ScrapedRunning, 0)
-			scrapedWaiting := sanitizeNonNegFloat(snap.ScrapedWaiting, 0)
+			scrapedWaiting = sanitizeNonNegFloat(snap.ScrapedWaiting, 0)
 			baseline := float64(max(0, snap.BaselineInFlight))
 			reconciled := scrapedRunning + scrapedWaiting + (localInFlight - baseline)
 			if !isFinite(reconciled) {
@@ -129,43 +171,139 @@ func ScoreCandidates(
 			hasKV = true
 		}
 
-		saturated := hasKV && kvUsage >= kvHardCap
+		observedTTFT := 0.0
+		observedTBT := 0.0
+		if hasSnap {
+			if isFinite(snap.ObservedTTFTMs) && snap.ObservedTTFTMs > 0 {
+				observedTTFT = snap.ObservedTTFTMs
+			}
+			if isFinite(snap.ObservedTBTMs) && snap.ObservedTBTMs > 0 {
+				observedTBT = snap.ObservedTBTMs
+			}
+		}
+
+		degraded := false
+		if breakers != nil {
+			if st, ok := breakers.Status(sliceID); ok && st.Degraded {
+				degraded = true
+			}
+		}
+
+		qSoft := cand.Slice.QueueSoftCap
+		if qSoft <= 0 {
+			qSoft = norm.QueueSoftCap
+		}
+		qHard := cand.Slice.QueueHardCap
+		if qHard <= 0 {
+			qHard = norm.QueueHardCap
+		}
+
+		kvSat := hasKV && kvUsage >= kvHardCap
+		qForCap := math.Max(scrapedWaiting, effectiveQueue)
+		qSat := qHard > 0 && (scrapedWaiting >= float64(qHard) || effectiveQueue >= float64(qHard))
+		saturated := kvSat || qSat
+
+		rejectReason := ""
+		switch {
+		case kvSat && qSat:
+			rejectReason = "kv_and_queue_hard_cap"
+		case kvSat:
+			rejectReason = "kv_hard_cap"
+		case qSat:
+			rejectReason = "queue_hard_cap"
+		}
+
+		satRatio := 0.0
+		if hasKV && kvHardCap > 0 {
+			satRatio = kvUsage / kvHardCap
+		}
+		if qHard > 0 {
+			qRatio := qForCap / float64(qHard)
+			if qRatio > satRatio {
+				satRatio = qRatio
+			}
+		}
+
 		ct := candidateTelemetry{
 			cand:           cand,
 			effectiveQueue: effectiveQueue,
+			scrapedWaiting: scrapedWaiting,
 			kvUsage:        kvUsage,
 			hasKV:          hasKV,
+			observedTTFTMs: observedTTFT,
+			observedTBTMs:  observedTBT,
+			degraded:       degraded,
+			queueSoftCap:   qSoft,
+			queueHardCap:   qHard,
 			saturated:      saturated,
+			rejectReason:   rejectReason,
+			satRatio:       satRatio,
 		}
 		allTelemetry = append(allTelemetry, ct)
-		if !saturated {
+		if saturated {
+			saturatedList = append(saturatedList, ct)
+		} else {
 			eligible = append(eligible, ct)
 		}
 	}
 
-	// KV hard-cap saturation fallback: fail fast if configured, otherwise degrade
+	scoredSaturated := scoreSubset(saturatedList, prefixScores, wCache, wQueue, wCost, wLatency, kvSoftCap, kvHardCap, maxQueueDefault, refTTFT, refTBT, norm)
+
+	// Hard-cap saturation fallback: fail fast if configured, otherwise degrade
 	// gracefully to the least-saturated subset.
 	if len(eligible) == 0 {
 		if norm.FailFastOnAllSaturated {
-			return nil
-		}
-		minKV := allTelemetry[0].kvUsage
-		for i := 1; i < len(allTelemetry); i++ {
-			if allTelemetry[i].kvUsage < minKV {
-				minKV = allTelemetry[i].kvUsage
+			return scoreEvaluation{
+				scored:    nil,
+				saturated: scoredSaturated,
 			}
 		}
-		for _, ct := range allTelemetry {
-			if ct.kvUsage <= minKV+kvFallbackTieEps {
-				eligible = append(eligible, ct)
-			}
+		eligible = selectLeastSaturatedSubset(allTelemetry)
+	}
+
+	scoredEligible := scoreSubset(eligible, prefixScores, wCache, wQueue, wCost, wLatency, kvSoftCap, kvHardCap, maxQueueDefault, refTTFT, refTBT, norm)
+	return scoreEvaluation{
+		scored:    scoredEligible,
+		saturated: scoredSaturated,
+	}
+}
+
+func selectLeastSaturatedSubset(all []candidateTelemetry) []candidateTelemetry {
+	if len(all) == 0 {
+		return nil
+	}
+	minRatio := all[0].satRatio
+	for i := 1; i < len(all); i++ {
+		if all[i].satRatio < minRatio {
+			minRatio = all[i].satRatio
 		}
+	}
+	out := make([]candidateTelemetry, 0, len(all))
+	for _, ct := range all {
+		if ct.satRatio <= minRatio+kvFallbackTieEps {
+			out = append(out, ct)
+		}
+	}
+	return out
+}
+
+func scoreSubset(
+	subset []candidateTelemetry,
+	prefixScores map[string]float64,
+	wCache, wQueue, wCost, wLatency float64,
+	kvSoftCap, kvHardCap float64,
+	maxQueueDefault int,
+	refTTFT, refTBT float64,
+	norm planner.NormalizationConfig,
+) []ScoredCandidate {
+	if len(subset) == 0 {
+		return nil
 	}
 
 	// Cost normalization:
 	// 1. When CostUSDHrBounds (MaxUSDHr > MinUSDHr) is configured and a node specifies
 	//    HourlyUSD, normalize directly via clamp01((HourlyUSD - MinUSDHr)/(MaxUSDHr - MinUSDHr)).
-	// 2. Otherwise use pool-relative normalization across eligible candidates.
+	// 2. Otherwise use pool-relative normalization across subset candidates.
 	boundsValid := norm.CostUSDHrBounds != nil &&
 		isFinite(norm.CostUSDHrBounds.MinUSDHr) &&
 		isFinite(norm.CostUSDHrBounds.MaxUSDHr) &&
@@ -173,7 +311,7 @@ func ScoreCandidates(
 
 	useHourlyUSD := true
 	if !boundsValid {
-		for _, ct := range eligible {
+		for _, ct := range subset {
 			if ct.cand.Node.Cost.HourlyUSD == nil {
 				useHourlyUSD = false
 				break
@@ -186,12 +324,12 @@ func ScoreCandidates(
 		}
 	}
 
-	rawCosts := make([]float64, len(eligible))
+	rawCosts := make([]float64, len(subset))
 	cMin := math.Inf(1)
 	cMax := math.Inf(-1)
 
 	if !boundsValid {
-		for i, ct := range eligible {
+		for i, ct := range subset {
 			var rc float64
 			if useHourlyUSD {
 				rc = *ct.cand.Node.Cost.HourlyUSD
@@ -211,8 +349,8 @@ func ScoreCandidates(
 	costSpan := cMax - cMin
 	kvSpan := kvHardCap - kvSoftCap
 
-	scored := make([]ScoredCandidate, 0, len(eligible))
-	for i, ct := range eligible {
+	scored := make([]ScoredCandidate, 0, len(subset))
+	for i, ct := range subset {
 		sliceID := ct.cand.Slice.SliceID
 
 		prefixMatch := 0.0
@@ -230,7 +368,20 @@ func ScoreCandidates(
 		if ct.hasKV && kvSpan > 0 {
 			uRamp = clamp01((ct.kvUsage - kvSoftCap) / kvSpan)
 		}
-		normQueueDepth := math.Max(baseQueue, uRamp)
+
+		qRamp := 0.0
+		qForCap := math.Max(ct.scrapedWaiting, ct.effectiveQueue)
+		if ct.queueSoftCap > 0 && qForCap >= float64(ct.queueSoftCap) {
+			if ct.queueHardCap > ct.queueSoftCap {
+				frac := clamp01((qForCap - float64(ct.queueSoftCap)) / float64(ct.queueHardCap-ct.queueSoftCap))
+				qRamp = 0.5 + 0.5*frac
+			} else {
+				frac := clamp01((qForCap - float64(ct.queueSoftCap)) / float64(ct.queueSoftCap))
+				qRamp = 0.5 + 0.5*frac
+			}
+		}
+
+		normQueueDepth := math.Max(baseQueue, math.Max(uRamp, qRamp))
 
 		normCost := 0.0
 		if boundsValid {
@@ -244,7 +395,20 @@ func ScoreCandidates(
 			normCost = clamp01((rawCosts[i] - cMin) / costSpan)
 		}
 
-		score := wCache*prefixMatch - wQueue*normQueueDepth - wCost*normCost
+		normLatency := 0.0
+		if ct.observedTTFTMs > 0 {
+			normLatency = math.Max(normLatency, clamp01(ct.observedTTFTMs/refTTFT))
+		}
+		if ct.observedTBTMs > 0 {
+			normLatency = math.Max(normLatency, clamp01(ct.observedTBTMs/refTBT))
+		}
+
+		degradedPenalty := 0.0
+		if ct.degraded {
+			degradedPenalty = degradedSoftPenalty
+		}
+
+		score := wCache*prefixMatch - wQueue*normQueueDepth - wCost*normCost - wLatency*normLatency - degradedPenalty
 		if !isFinite(score) {
 			score = -1.0
 		}
@@ -255,8 +419,13 @@ func ScoreCandidates(
 			PrefixMatch:    prefixMatch,
 			NormQueueDepth: normQueueDepth,
 			NormCostTier:   normCost,
+			NormLatency:    normLatency,
 			EffectiveQueue: ct.effectiveQueue,
 			KVUsage:        ct.kvUsage,
+			Degraded:       ct.degraded,
+			Saturated:      ct.saturated,
+			HardCapped:     ct.saturated,
+			RejectReason:   ct.rejectReason,
 		})
 	}
 
@@ -276,6 +445,13 @@ func compareScoredDescending(a, b ScoredCandidate) int {
 	// Tertiary: lower known KVUsage first.
 	if c := compareKVPreference(a.KVUsage, b.KVUsage); c != 0 {
 		return c
+	}
+	// Prefer non-degraded slices over slow-burn degraded slices on tie.
+	if a.Degraded != b.Degraded {
+		if !a.Degraded {
+			return -1
+		}
+		return 1
 	}
 	// Quaternary: lower Pool.Priority number (higher operational priority) first.
 	if c := cmp.Compare(a.Candidate.Pool.Priority, b.Candidate.Pool.Priority); c != 0 {

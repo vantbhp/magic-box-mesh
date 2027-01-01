@@ -1,0 +1,5 @@
+timestamp, index, name, utilization.gpu [%], utilization.memory [%], memory.used [MiB], memory.free [MiB], memory.total [MiB], temperature.gpu, power.draw [W], clocks.current.sm [MHz], pstate
+2027/01/01 15:37:36.369, 0, NVIDIA H100 NVL, 0, 0, 88123, 7210, 95830, 49.69, 98.83, 1785, P0
+2027/01/01 15:37:36.371, 1, NVIDIA H100 NVL, 0, 0, 90439, 4894, 95830, 47.47, 97.31, 1785, P0
+2027/01/01 15:37:37.372, 0, NVIDIA H100 NVL, 0, 0, 88123, 7210, 95830, 49.66, 98.84, 1785, P0
+2027/01/01 15:37:37.373, 1, NVIDIA H100 NVL, 0, 0, 90439, 4894, 95830, 47.44, 97.35, 1785, P0

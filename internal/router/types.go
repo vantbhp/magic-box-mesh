@@ -39,6 +39,7 @@ const (
 	HeaderSelectedSlice  = "X-MagicBox-Slice"
 	HeaderSelectedVendor = "X-MagicBox-Vendor"
 	HeaderSLATier        = "X-MagicBox-SLA"
+	HeaderSLATierAlias   = "X-MagicBox-SLA-Tier"
 	HeaderServingRole    = "X-MagicBox-Serving-Role"
 	HeaderCanaryRole     = "X-MagicBox-Canary-Role"
 )
@@ -90,8 +91,13 @@ type ScoredCandidate struct {
 	PrefixMatch    float64
 	NormQueueDepth float64
 	NormCostTier   float64
+	NormLatency    float64
 	EffectiveQueue float64
 	KVUsage        float64
+	Degraded       bool
+	Saturated      bool
+	HardCapped     bool
+	RejectReason   string
 }
 
 // ProxyStats exposes live atomic counters for data-plane proxying and safety rejections.
@@ -102,6 +108,7 @@ type ProxyStats struct {
 	PostFirstByteAborts int64 `json:"post_first_byte_aborts"`
 	ClientCancellations int64 `json:"client_cancellations"`
 	Rejected503         int64 `json:"rejected_503"`
+	Rejected429         int64 `json:"rejected_429"`
 	Rejected413         int64 `json:"rejected_413"`
 }
 
@@ -121,15 +128,16 @@ type Router interface {
 
 // Dependencies wires Layer-0/Layer-1 collaborators and optional test hooks into NewRouter.
 type Dependencies struct {
-	Config     *planner.MeshConfig
-	ConfigPath string // Optional: mesh.yaml path used by POST /admin/v1/reload with empty body
-	Metrics    telemetry.MetricsStore
-	Breakers   breaker.BreakerController
-	Canaries   canary.CanaryController
-	Prefix     PrefixIndex                 // Optional: defaults to NewShardedPrefixIndex
-	Transport  *http.Transport             // Optional: defaults to tuned streaming Transport (DisableCompression: true)
-	Clock      func() time.Time            // Optional: defaults to time.Now
-	RandIntN   func(int) int               // Optional: deterministic P2C injection for tests
-	EnvLookup  func(string) (string, bool) // Optional: defaults to os.LookupEnv
-	PrefixSeed []byte                      // Optional: deterministic prefix hash seed for tests
+	Config        *planner.MeshConfig
+	ConfigPath    string   // Optional: mesh.yaml path used by POST /admin/v1/reload with empty body
+	NodeFragments []string // Optional: --node-fragment paths merged with ConfigPath on reload
+	Metrics       telemetry.MetricsStore
+	Breakers      breaker.BreakerController
+	Canaries      canary.CanaryController
+	Prefix        PrefixIndex                 // Optional: defaults to NewShardedPrefixIndex
+	Transport     *http.Transport             // Optional: defaults to tuned streaming Transport (DisableCompression: true)
+	Clock         func() time.Time            // Optional: defaults to time.Now
+	RandIntN      func(int) int               // Optional: deterministic P2C injection for tests
+	EnvLookup     func(string) (string, bool) // Optional: defaults to os.LookupEnv
+	PrefixSeed    []byte                      // Optional: deterministic prefix hash seed for tests
 }

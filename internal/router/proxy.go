@@ -128,7 +128,9 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 		if opState == OpStateLoading || opState == OpStateDraining || opState == OpStateEmpty {
 			rt.stats.rejected503.Add(1)
 			w.Header().Set("Retry-After", "2")
-			w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+			if snap.exposeDebugHeaders() {
+				w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+			}
 			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "mesh_not_ready",
 				fmt.Sprintf("mesh router is in %s state", opState))
 			return
@@ -195,34 +197,48 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 			}
 		}
 
-		// Enforce optional fail-closed vendor pinning header (X-MagicBox-Vendor / X-MBM-Vendor).
+		trustHeaders := snap.trustInternalRoutingHeaders()
+
+		// Enforce optional fail-closed vendor pinning header only when internal routing headers are trusted.
 		candidates := allCands
-		if pinnedVendor, pinned := snap.requestedVendorPin(r); pinned {
-			filtered := make([]Candidate, 0, len(allCands))
-			for _, c := range allCands {
-				if c.Pool.Vendor == pinnedVendor {
-					filtered = append(filtered, c)
+		if trustHeaders {
+			if pinnedVendor, pinned := snap.requestedVendorPin(r); pinned {
+				filtered := make([]Candidate, 0, len(allCands))
+				for _, c := range allCands {
+					if c.Pool.Vendor == pinnedVendor {
+						filtered = append(filtered, c)
+					}
 				}
+				if len(filtered) == 0 {
+					rt.stats.rejected503.Add(1)
+					w.Header().Set("Retry-After", "2")
+					if snap.exposeDebugHeaders() {
+						w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+					}
+					writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+						"no_candidates_for_pinned_vendor",
+						fmt.Sprintf("no slices available for model %q on pinned vendor %q", logicalModelID, pinnedVendor))
+					return
+				}
+				candidates = filtered
 			}
-			if len(filtered) == 0 {
-				rt.stats.rejected503.Add(1)
-				w.Header().Set("Retry-After", "2")
-				w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
-				writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
-					"no_candidates_for_pinned_vendor",
-					fmt.Sprintf("no slices available for model %q on pinned vendor %q", logicalModelID, pinnedVendor))
-				return
-			}
-			candidates = filtered
 		}
 
 		// Apply ServingRole and MaxContextTokens candidate preference filters cleanly.
-		candidates = filterCandidatesByServingRole(candidates, endpointKind, r.Header.Get(HeaderServingRole))
+		servingRoleHdr := ""
+		if trustHeaders {
+			servingRoleHdr = r.Header.Get(HeaderServingRole)
+		}
+		candidates = filterCandidatesByServingRole(candidates, endpointKind, servingRoleHdr)
 		candidates = filterCandidatesByMaxContext(candidates, estimateRequestTokens(meta))
 
 		// Evaluate canary routing and asynchronous shadow mirroring decision.
-		sessionKey := strings.TrimSpace(r.Header.Get(snap.stickySessionHeader()))
-		canaryOverride := strings.TrimSpace(r.Header.Get(snap.canaryOverrideHeader()))
+		sessionKey := ""
+		canaryOverride := ""
+		if trustHeaders {
+			sessionKey = strings.TrimSpace(r.Header.Get(snap.stickySessionHeader()))
+			canaryOverride = strings.TrimSpace(r.Header.Get(snap.canaryOverrideHeader()))
+		}
 		var canaryDec canary.Decision
 		if rt.canaries != nil {
 			canaryDec = rt.canaries.Decide(logicalModelID, sessionKey, canaryOverride)
@@ -260,14 +276,21 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 			}
 		}
 
-		// TRAP-06: Skip shadow dispatch whenever incoming request already carries X-MagicBox-Shadow.
-		if canaryDec.ShouldShadow && canaryDec.ShadowPoolID != "" && rt.canaries != nil &&
-			strings.TrimSpace(r.Header.Get(HeaderShadow)) == "" {
+		// TRAP-06: Skip shadow dispatch whenever a trusted internal request carries X-MagicBox-Shadow.
+		isShadowLoop := trustHeaders && strings.TrimSpace(r.Header.Get(HeaderShadow)) != ""
+		if canaryDec.ShouldShadow && canaryDec.ShadowPoolID != "" && rt.canaries != nil && !isShadowLoop {
 			rt.maybeDispatchShadow(snap, r, reqBody, canaryDec)
 		}
 
 		// Extract prefix keys and look up warm affinity ONCE outside the admission lock.
-		weights := snap.resolveWeights(logicalModelID, r.Header.Get(HeaderSLATier))
+		slaHeader := ""
+		if trustHeaders {
+			slaHeader = strings.TrimSpace(r.Header.Get(HeaderSLATier))
+			if slaHeader == "" {
+				slaHeader = strings.TrimSpace(r.Header.Get(HeaderSLATierAlias))
+			}
+		}
+		weights := snap.resolveWeights(logicalModelID, slaHeader)
 		var prefixKeys []BlockHash
 		var prefixScores map[string]float64
 		if rt.prefix != nil {
@@ -289,6 +312,7 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 		var lockedPrimaryVendor planner.Vendor
 
 		var lastErr *preCommitError
+		sawAllSaturated := false
 
 		for attempt := 0; attempt < maxAttempts; attempt++ {
 			if r.Context().Err() != nil {
@@ -301,7 +325,7 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 				poolForAttempt = filterCandidatesByVendor(poolForAttempt, lockedPrimaryVendor)
 			}
 
-			chosen, releaseAttempt, acquired := rt.selectAndAcquire(
+			chosen, releaseAttempt, acqOutcome := rt.selectAndAcquire(
 				snap,
 				logicalModelID,
 				poolForAttempt,
@@ -309,7 +333,10 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 				weights,
 				tried,
 			)
-			if !acquired && !switchedToBaseline && len(baselineFallback) > 0 {
+			if acqOutcome == acquireAllSaturated {
+				sawAllSaturated = true
+			}
+			if acqOutcome != acquireOK && !switchedToBaseline && len(baselineFallback) > 0 {
 				fbPool := baselineFallback
 				if !allowCrossVendor && lockedPrimaryVendor != "" {
 					fbPool = filterCandidatesByVendor(fbPool, lockedPrimaryVendor)
@@ -318,7 +345,7 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 					switchedToBaseline = true
 					activePool = fbPool
 					activeCanaryRole = canary.RoleBaseline
-					chosen, releaseAttempt, acquired = rt.selectAndAcquire(
+					chosen, releaseAttempt, acqOutcome = rt.selectAndAcquire(
 						snap,
 						logicalModelID,
 						activePool,
@@ -326,9 +353,12 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 						weights,
 						tried,
 					)
+					if acqOutcome == acquireAllSaturated {
+						sawAllSaturated = true
+					}
 				}
 			}
-			if !acquired {
+			if acqOutcome != acquireOK {
 				break
 			}
 			if lockedPrimaryVendor == "" {
@@ -341,7 +371,7 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 
 			res, attemptErr := rt.attemptPreCommit(snap, r, chosen.Candidate, reqBody, reqModel, meta.Stream)
 			if attemptErr == nil {
-				// Phase 2: Commit Barrier — hand off to commitAndStream with NO retry loop or candidates.
+				// Phase 2: Commit Barrier: hand off to commitAndStream with NO retry loop or candidates.
 				effectiveDec := canaryDec
 				effectiveDec.Role = activeCanaryRole
 				rt.commitAndStream(snap, w, r, res, chosen.Candidate, effectiveDec, prefixKeys, releaseAttempt)
@@ -376,10 +406,24 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 			}
 		}
 
+		// Distinguish all live slices hard-capped (HTTP 429) from breaker OPEN / no healthy backends (HTTP 503).
+		if lastErr == nil && sawAllSaturated {
+			rt.stats.rejected429.Add(1)
+			w.Header().Set("Retry-After", "1")
+			if snap.exposeDebugHeaders() {
+				w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
+			}
+			writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error", "slice_overloaded",
+				"all eligible upstream slices are saturated at KV or queue hard cap")
+			return
+		}
+
 		// All pre-commit attempts exhausted without writing a single byte to w.
 		rt.stats.rejected503.Add(1)
 		w.Header().Set("Retry-After", "2")
-		w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
+		if snap.exposeDebugHeaders() {
+			w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
+		}
 		errMsg := "no healthy upstream slices available to serve request"
 		if lastErr != nil && lastErr.err != nil {
 			errMsg = fmt.Sprintf("upstream unavailable after pre-commit attempts: %v", lastErr.err)
@@ -387,6 +431,14 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "upstream_unavailable", errMsg)
 	}
 }
+
+type acquireOutcome uint8
+
+const (
+	acquireNoHealthy acquireOutcome = iota
+	acquireAllSaturated
+	acquireOK
+)
 
 // selectAndAcquire atomically runs ScoreCandidates -> epsilon-tie P2C -> breaker.Allow -> IncInFlight
 // inside a sub-microsecond per-model mutex that is NEVER held across network I/O (TRAP-04).
@@ -397,7 +449,7 @@ func (rt *meshRouter) selectAndAcquire(
 	prefixScores map[string]float64,
 	weights planner.ScoreWeights,
 	tried map[string]bool,
-) (ScoredCandidate, func(), bool) {
+) (ScoredCandidate, func(), acquireOutcome) {
 	mu := rt.modelAdmissionMutex(logicalModelID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -409,52 +461,91 @@ func (rt *meshRouter) selectAndAcquire(
 		}
 	}
 	if len(remaining) == 0 {
-		return ScoredCandidate{}, nil, false
+		return ScoredCandidate{}, nil, acquireNoHealthy
 	}
 
 	now := rt.clock()
-	scored := ScoreCandidates(remaining, prefixScores, rt.metrics, weights, snap.cfg.Routing.Normalization, now)
-	if len(scored) == 0 {
+	norm := snap.cfg.Routing.Normalization
+	eval := scoreCandidatesDetailed(remaining, prefixScores, rt.metrics, rt.breakers, weights, norm, now)
+	algorithm := snap.cfg.Routing.Algorithm
+	eps := snap.epsilonTieBand()
+
+	tryList := func(list []ScoredCandidate) (ScoredCandidate, func(), bool) {
+		if len(list) == 0 {
+			return ScoredCandidate{}, nil, false
+		}
+		sortByAlgorithm(list, algorithm)
+		for len(list) > 0 {
+			idx := selectFromScored(list, algorithm, eps, rt.randIntN)
+			chosen := list[idx]
+			sliceID := chosen.Candidate.Slice.SliceID
+
+			allowed := true
+			releaseBreaker := func() {}
+			if rt.breakers != nil {
+				allowed, releaseBreaker = rt.breakers.Allow(sliceID)
+			}
+
+			tried[sliceID] = true
+			if !allowed {
+				list = append(list[:idx], list[idx+1:]...)
+				continue
+			}
+
+			if rt.metrics != nil {
+				rt.metrics.IncInFlight(sliceID)
+			}
+
+			var once sync.Once
+			release := func() {
+				once.Do(func() {
+					releaseBreaker()
+					if rt.metrics != nil {
+						rt.metrics.DecInFlight(sliceID)
+					}
+				})
+			}
+			return chosen, release, true
+		}
 		return ScoredCandidate{}, nil, false
 	}
-	algorithm := snap.cfg.Routing.Algorithm
-	sortByAlgorithm(scored, algorithm)
 
-	eps := snap.epsilonTieBand()
-	for len(scored) > 0 {
-		idx := selectFromScored(scored, algorithm, eps, rt.randIntN)
-		chosen := scored[idx]
-		sliceID := chosen.Candidate.Slice.SliceID
-
-		allowed := true
-		releaseBreaker := func() {}
-		if rt.breakers != nil {
-			allowed, releaseBreaker = rt.breakers.Allow(sliceID)
-		}
-
-		tried[sliceID] = true
-		if !allowed {
-			scored = append(scored[:idx], scored[idx+1:]...)
-			continue
-		}
-
-		if rt.metrics != nil {
-			rt.metrics.IncInFlight(sliceID)
-		}
-
-		var once sync.Once
-		release := func() {
-			once.Do(func() {
-				releaseBreaker()
-				if rt.metrics != nil {
-					rt.metrics.DecInFlight(sliceID)
-				}
-			})
-		}
-		return chosen, release, true
+	if chosen, release, ok := tryList(eval.scored); ok {
+		return chosen, release, acquireOK
 	}
 
-	return ScoredCandidate{}, nil, false
+	if len(eval.saturated) > 0 {
+		// Check whether any hard-capped slice is live (breaker CLOSED / no breaker) so we
+		// distinguish true saturation (HTTP 429) from all-OPEN breakers (HTTP 503).
+		hasLiveSaturated := false
+		for _, sc := range eval.saturated {
+			if rt.breakers == nil {
+				hasLiveSaturated = true
+				break
+			}
+			if st, ok := rt.breakers.Status(sc.Candidate.Slice.SliceID); !ok || st.State == breaker.StateClosed {
+				hasLiveSaturated = true
+				break
+			}
+		}
+		if hasLiveSaturated {
+			if norm.FailFastOnAllSaturated {
+				return ScoredCandidate{}, nil, acquireAllSaturated
+			}
+			// Graceful fallback when non-saturated slices were breaker-OPEN but a saturated slice is live.
+			fallback := make([]ScoredCandidate, 0, len(eval.saturated))
+			for _, sc := range eval.saturated {
+				if !tried[sc.Candidate.Slice.SliceID] {
+					fallback = append(fallback, sc)
+				}
+			}
+			if chosen, release, ok := tryList(fallback); ok {
+				return chosen, release, acquireOK
+			}
+		}
+	}
+
+	return ScoredCandidate{}, nil, acquireNoHealthy
 }
 
 // attemptPreCommit performs Phase 1 against ONE candidate slice.
@@ -495,7 +586,7 @@ func (rt *meshRouter) attemptPreCommit(
 		}
 	}
 	upReq.ContentLength = int64(len(attemptBody))
-	rt.populateUpstreamHeaders(upReq.Header, r.Header, r.URL.Path, cand.Slice.APIKeyEnv)
+	rt.populateUpstreamHeaders(snap, upReq.Header, r.Header, r.URL.Path, cand.Slice.APIKeyEnv)
 
 	startTime := rt.clock()
 	// #nosec G704 -- upstream slice endpoints are validated by planner.Validate and redirects are disabled
@@ -550,8 +641,8 @@ func (rt *meshRouter) attemptPreCommit(
 		}
 	}
 
-	ttftTimeout := snap.ttftTimeout()
-	tbtTimeout := snap.tbtTimeout()
+	ttftTimeout := snap.effectiveTTFTTimeout(cand)
+	tbtTimeout := snap.effectiveTBTTimeout(cand)
 
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	isSSE := strings.Contains(contentType, "text/event-stream")
@@ -850,13 +941,15 @@ func (rt *meshRouter) commitAndStream(
 	}
 
 	copySafeResponseHeaders(w.Header(), res.resp.Header, res.isSSE)
-	w.Header().Set(HeaderSelectedNode, cand.Node.NodeID)
-	w.Header().Set(HeaderSelectedPool, cand.Pool.PoolID)
-	w.Header().Set(HeaderSelectedSlice, sliceID)
-	w.Header().Set(HeaderSelectedVendor, string(cand.Pool.Vendor))
-	w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
-	if canaryDec.Role != "" && canaryDec.Role != canary.RoleNone {
-		w.Header().Set(HeaderCanaryRole, string(canaryDec.Role))
+	if snap.exposeDebugHeaders() {
+		w.Header().Set(HeaderSelectedNode, cand.Node.NodeID)
+		w.Header().Set(HeaderSelectedPool, cand.Pool.PoolID)
+		w.Header().Set(HeaderSelectedSlice, sliceID)
+		w.Header().Set(HeaderSelectedVendor, string(cand.Pool.Vendor))
+		w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
+		if canaryDec.Role != "" && canaryDec.Role != canary.RoleNone {
+			w.Header().Set(HeaderCanaryRole, string(canaryDec.Role))
+		}
 	}
 
 	rc := http.NewResponseController(w)
@@ -1047,7 +1140,7 @@ func (rt *meshRouter) streamNonSSEBody(
 	downstreamTimeout time.Duration,
 ) {
 	sliceID := cand.Slice.SliceID
-	readTimeout := snap.ttftTimeout()
+	readTimeout := snap.effectiveTTFTTimeout(cand)
 
 	for {
 		if r.Context().Err() != nil {
@@ -1201,6 +1294,16 @@ func (rt *meshRouter) maybeDispatchShadow(snap *routingSnapshot, r *http.Request
 		corrID = "mbm-" + strconv.FormatUint(rt.reqSeq.Add(1), 10)
 	}
 
+	shadowHeaders := r.Header.Clone()
+	if !snap.trustInternalRoutingHeaders() {
+		// Prevent untrusted callers from suppressing shadow dispatch or spoofing internal routing headers.
+		for rawKey := range shadowHeaders {
+			if isInternalRoutingHeader(snap, textproto.CanonicalMIMEHeaderKey(rawKey)) {
+				shadowHeaders.Del(rawKey)
+			}
+		}
+	}
+
 	rt.canaries.DispatchShadow(canary.ShadowRequest{
 		ExperimentID:  dec.ExperimentID,
 		TargetPoolID:  dec.ShadowPoolID,
@@ -1209,18 +1312,43 @@ func (rt *meshRouter) maybeDispatchShadow(snap *routingSnapshot, r *http.Request
 		Method:        r.Method,
 		Path:          r.URL.Path,
 		RawQuery:      r.URL.RawQuery,
-		Headers:       r.Header.Clone(),
+		Headers:       shadowHeaders,
 		Body:          reqBody,
 		CorrelationID: corrID,
 	})
 }
 
-func (rt *meshRouter) populateUpstreamHeaders(dst, src http.Header, reqPath, apiKeyEnv string) {
+func isInternalRoutingHeader(snap *routingSnapshot, canon string) bool {
+	if strings.HasPrefix(strings.ToLower(canon), "x-magicbox-") ||
+		canon == textproto.CanonicalMIMEHeaderKey(HeaderVendorPinAlias) {
+		return true
+	}
+	if snap != nil {
+		if h := strings.TrimSpace(snap.stickySessionHeader()); h != "" && canon == textproto.CanonicalMIMEHeaderKey(h) {
+			return true
+		}
+		if h := strings.TrimSpace(snap.canaryOverrideHeader()); h != "" && canon == textproto.CanonicalMIMEHeaderKey(h) {
+			return true
+		}
+		if snap.cfg != nil {
+			if h := strings.TrimSpace(snap.cfg.Routing.VendorPinHeader); h != "" && canon == textproto.CanonicalMIMEHeaderKey(h) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (rt *meshRouter) populateUpstreamHeaders(snap *routingSnapshot, dst, src http.Header, reqPath, apiKeyEnv string) {
 	connTokens := collectConnectionTokens(src)
+	stripInternal := !snap.trustInternalRoutingHeaders()
 
 	for rawKey, vals := range src {
 		canon := textproto.CanonicalMIMEHeaderKey(rawKey)
 		if hopByHopHeaders[canon] || strippedClientAuthHeaders[canon] || connTokens[canon] {
+			continue
+		}
+		if stripInternal && isInternalRoutingHeader(snap, canon) {
 			continue
 		}
 		for _, v := range vals {

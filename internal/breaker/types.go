@@ -52,15 +52,21 @@ type RequestOutcome struct {
 
 // TelemetrySample conveys an out-of-band telemetry scrape observation for a slice.
 type TelemetrySample struct {
-	ScrapeOK   bool
-	KVUsage    float64
-	ObservedAt time.Time
+	ScrapeOK       bool
+	KVUsage        float64
+	ActiveInFlight int64
+	ScrapeSeq      uint64
+	ObservedAt     time.Time
 }
 
 // SliceBreakerStatus is a value snapshot of one slice's circuit breaker state.
 type SliceBreakerStatus struct {
 	SliceID            string    `json:"slice_id"`
 	State              State     `json:"state"`
+	Degraded           bool      `json:"degraded"`
+	EWMATTFTMs         float64   `json:"ewma_ttft_ms,omitempty"`
+	BaselineTTFTMs     float64   `json:"baseline_ttft_ms,omitempty"`
+	SlowBurnSamples    int       `json:"slow_burn_samples,omitempty"`
 	ConsecutiveZombies int       `json:"consecutive_zombies"`
 	Consecutive5xx     int       `json:"consecutive_5xx"`
 	WindowZombies      int       `json:"window_zombies"`
@@ -98,6 +104,7 @@ type BreakerController interface {
 	Allow(sliceID string) (allowed bool, release func())
 	RecordOutcome(sliceID string, outcome RequestOutcome)
 	ObserveTelemetry(sliceID string, sample TelemetrySample)
+	NotifyScrapeHealth(sliceID string, healthy bool)
 	SetOnTrip(fn func(sliceID string, reason string))
 	ForceOpen(sliceID string, reason string) error
 	ForceDrain(sliceID string, reason string) error

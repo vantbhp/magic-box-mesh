@@ -9,12 +9,13 @@ import "net/netip"
 
 // Canonical schema version and default sizing constants.
 const (
-	CanonicalAPIVersion        = "magic-box-mesh/v1"
-	CanonicalKind              = "MeshConfig"
-	MaxConfigFileBytes   int64 = 2 * 1024 * 1024  // 2 MiB hard YAML cap
-	DefaultMaxBodyBytes  int64 = 16 * 1024 * 1024 // 16 MiB (16777216) founder-locked default
-	MinMaxBodyBytes      int64 = 1024
-	DefaultMaxScrapeBody int64 = 4 * 1024 * 1024 // 4 MiB scrape cap
+	CanonicalAPIVersion                = "magic-box-mesh/v1"
+	CanonicalNodeFragmentVersion       = "magic-box-node/v1"
+	CanonicalKind                      = "MeshConfig"
+	MaxConfigFileBytes           int64 = 2 * 1024 * 1024  // 2 MiB hard YAML cap
+	DefaultMaxBodyBytes          int64 = 16 * 1024 * 1024 // 16 MiB (16777216) founder-locked default
+	MinMaxBodyBytes              int64 = 1024
+	DefaultMaxScrapeBody         int64 = 4 * 1024 * 1024 // 4 MiB scrape cap
 )
 
 // Vendor identifies an accelerator silicon family.
@@ -171,6 +172,16 @@ type MeshConfig struct {
 	Models         []ModelConfig        `yaml:"models" json:"models"`
 }
 
+// NodeFragment defines the reusable per-host wire fragment emitted by
+// `<vendor>-box export-mesh --fragment` (schema_version: magic-box-node/v1).
+type NodeFragment struct {
+	SchemaVersion string               `yaml:"schema_version" json:"schema_version"`
+	FabricDomains []FabricDomainConfig `yaml:"fabric_domains" json:"fabric_domains"`
+	Nodes         []NodeConfig         `yaml:"nodes" json:"nodes"`
+	Pools         []PoolConfig         `yaml:"pools" json:"pools"`
+	Models        []ModelConfig        `yaml:"models" json:"models"`
+}
+
 // MetadataConfig holds cluster identity and provenance labels.
 type MetadataConfig struct {
 	Name        string            `yaml:"name" json:"name"`
@@ -191,6 +202,7 @@ type NetworkConfig struct {
 	AllowPublicBind    bool             `yaml:"allow_public_bind,omitempty" json:"allow_public_bind,omitempty"`
 	AllowPrivateAdmin  bool             `yaml:"allow_private_admin,omitempty" json:"allow_private_admin,omitempty"`
 	AllowPublicAdmin   bool             `yaml:"allow_public_admin,omitempty" json:"allow_public_admin,omitempty"`
+	ExposeDebugHeaders bool             `yaml:"expose_debug_headers,omitempty" json:"expose_debug_headers,omitempty"`
 	AllowedCIDRs       []string         `yaml:"allowed_cidrs,omitempty" json:"allowed_cidrs,omitempty"`
 	Tailscale          *TailscaleConfig `yaml:"tailscale,omitempty" json:"tailscale,omitempty"`
 	SSH                *SSHConfig       `yaml:"ssh,omitempty" json:"ssh,omitempty"`
@@ -222,11 +234,13 @@ type AuthConfig struct {
 	AdminAPIKeyEnv     string `yaml:"admin_api_key_env,omitempty" json:"admin_api_key_env,omitempty"`
 }
 
-// ScoreWeights parameterizes the composite scorer: w_cache*PrefixMatch - w_queue*NormQueue - w_cost*NormCost.
+// ScoreWeights parameterizes the composite scorer:
+// w_cache*PrefixMatch - w_queue*NormQueue - w_cost*NormCost - w_latency*NormLatency.
 type ScoreWeights struct {
-	WCache float64 `yaml:"w_cache" json:"w_cache"`
-	WQueue float64 `yaml:"w_queue" json:"w_queue"`
-	WCost  float64 `yaml:"w_cost" json:"w_cost"`
+	WCache   float64 `yaml:"w_cache" json:"w_cache"`
+	WQueue   float64 `yaml:"w_queue" json:"w_queue"`
+	WCost    float64 `yaml:"w_cost" json:"w_cost"`
+	WLatency float64 `yaml:"w_latency,omitempty" json:"w_latency,omitempty"`
 }
 
 // CostBoundsConfig configures optional min/max hourly USD normalization bounds.
@@ -243,6 +257,10 @@ type NormalizationConfig struct {
 	PrefixCacheCapacity    int                  `yaml:"prefix_cache_capacity" json:"prefix_cache_capacity"`
 	PrefixCacheTTLSec      int                  `yaml:"prefix_cache_ttl_sec" json:"prefix_cache_ttl_sec"`
 	MaxQueueRef            int                  `yaml:"max_queue_ref" json:"max_queue_ref"`
+	QueueSoftCap           int                  `yaml:"queue_soft_cap,omitempty" json:"queue_soft_cap,omitempty"`
+	QueueHardCap           int                  `yaml:"queue_hard_cap,omitempty" json:"queue_hard_cap,omitempty"`
+	LatencyRefTTFTMs       float64              `yaml:"latency_ref_ttft_ms,omitempty" json:"latency_ref_ttft_ms,omitempty"`
+	LatencyRefTBTMs        float64              `yaml:"latency_ref_tbt_ms,omitempty" json:"latency_ref_tbt_ms,omitempty"`
 	KVSoftCap              float64              `yaml:"kv_soft_cap" json:"kv_soft_cap"`
 	KVHardCap              float64              `yaml:"kv_hard_cap" json:"kv_hard_cap"`
 	FailFastOnAllSaturated bool                 `yaml:"fail_fast_on_all_saturated,omitempty" json:"fail_fast_on_all_saturated,omitempty"`
@@ -260,6 +278,7 @@ type RoutingConfig struct {
 	Normalization                   NormalizationConfig      `yaml:"normalization" json:"normalization"`
 	StickySessionHeader             string                   `yaml:"sticky_session_header" json:"sticky_session_header"`
 	VendorPinHeader                 string                   `yaml:"vendor_pin_header,omitempty" json:"vendor_pin_header,omitempty"`
+	TrustInternalRoutingHeaders     bool                     `yaml:"trust_internal_routing_headers,omitempty" json:"trust_internal_routing_headers,omitempty"`
 	AllowCrossVendorL7Fallback      *bool                    `yaml:"allow_cross_vendor_l7_fallback,omitempty" json:"allow_cross_vendor_l7_fallback,omitempty"`
 	MaxRequestBodyBytes             int64                    `yaml:"max_request_body_bytes,omitempty" json:"max_request_body_bytes,omitempty"`
 	MaxPreFirstByteRetries          *int                     `yaml:"max_pre_first_byte_retries,omitempty" json:"max_pre_first_byte_retries,omitempty"`
@@ -310,6 +329,11 @@ type CircuitBreakerConfig struct {
 	WindowSec               int                 `yaml:"window_sec,omitempty" json:"window_sec,omitempty"`
 	MinWindowSamples        int                 `yaml:"min_window_samples,omitempty" json:"min_window_samples,omitempty"`
 	ZombieRateThreshold     float64             `yaml:"zombie_rate_threshold,omitempty" json:"zombie_rate_threshold,omitempty"`
+	WindowZombieCountToTrip int                 `yaml:"window_zombie_count_to_trip,omitempty" json:"window_zombie_count_to_trip,omitempty"`
+	SlowBurnTTFTRatio       float64             `yaml:"slow_burn_ttft_ratio,omitempty" json:"slow_burn_ttft_ratio,omitempty"`
+	SlowBurnTTFTMs          float64             `yaml:"slow_burn_ttft_ms,omitempty" json:"slow_burn_ttft_ms,omitempty"`
+	SlowBurnMinSamples      int                 `yaml:"slow_burn_min_samples,omitempty" json:"slow_burn_min_samples,omitempty"`
+	SlowBurnTripOnDegraded  bool                `yaml:"slow_burn_trip_on_degraded,omitempty" json:"slow_burn_trip_on_degraded,omitempty"`
 	OpenCooldownMs          int                 `yaml:"open_cooldown_ms" json:"open_cooldown_ms"`
 	MaxCooldownMs           int                 `yaml:"max_cooldown_ms,omitempty" json:"max_cooldown_ms,omitempty"`
 	HalfOpenMaxProbes       int                 `yaml:"half_open_max_probes,omitempty" json:"half_open_max_probes,omitempty"`
@@ -441,6 +465,10 @@ type SliceConfig struct {
 	HBMBudgetGiB     float64             `yaml:"hbm_budget_gib" json:"hbm_budget_gib"`
 	MaxContextTokens int                 `yaml:"max_context_tokens" json:"max_context_tokens"`
 	MaxQueueRef      int                 `yaml:"max_queue_ref,omitempty" json:"max_queue_ref,omitempty"`
+	QueueSoftCap     int                 `yaml:"queue_soft_cap,omitempty" json:"queue_soft_cap,omitempty"`
+	QueueHardCap     int                 `yaml:"queue_hard_cap,omitempty" json:"queue_hard_cap,omitempty"`
+	TTFTTimeoutMs    int                 `yaml:"ttft_timeout_ms,omitempty" json:"ttft_timeout_ms,omitempty"`
+	MaxTBTStallMs    int                 `yaml:"max_tbt_stall_ms,omitempty" json:"max_tbt_stall_ms,omitempty"`
 	Weight           int                 `yaml:"weight,omitempty" json:"weight,omitempty"`
 	UsePatch         bool                `yaml:"use_patch" json:"use_patch"`
 	Parallelism      ParallelismConfig   `yaml:"parallelism" json:"parallelism"`
@@ -465,6 +493,8 @@ type PoolConfig struct {
 	PatchEnvVar        string        `yaml:"patch_env_var,omitempty" json:"patch_env_var,omitempty"`
 	CostTier           CostTier      `yaml:"cost_tier" json:"cost_tier"`
 	Priority           int           `yaml:"priority" json:"priority"`
+	TTFTTimeoutMs      int           `yaml:"ttft_timeout_ms,omitempty" json:"ttft_timeout_ms,omitempty"`
+	MaxTBTStallMs      int           `yaml:"max_tbt_stall_ms,omitempty" json:"max_tbt_stall_ms,omitempty"`
 	Slices             []SliceConfig `yaml:"slices" json:"slices"`
 }
 

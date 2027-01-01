@@ -192,7 +192,9 @@ func constantTimeTokenEqual(provided, expected string) bool {
 func (rt *meshRouter) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	snap := rt.snap.Load()
 	state := rt.operationalStateWithSnap(snap)
-	w.Header().Set(HeaderMeshState, strings.ToLower(string(state)))
+	if snap.exposeDebugHeaders() {
+		w.Header().Set(HeaderMeshState, strings.ToLower(string(state)))
+	}
 	writeJSONResponse(w, http.StatusOK, map[string]any{
 		"status":            "ok",
 		"mesh_name":         snap.cfg.Metadata.Name,
@@ -203,7 +205,9 @@ func (rt *meshRouter) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 func (rt *meshRouter) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 	snap := rt.snap.Load()
 	state := rt.operationalStateWithSnap(snap)
-	w.Header().Set(HeaderMeshState, strings.ToLower(string(state)))
+	if snap.exposeDebugHeaders() {
+		w.Header().Set(HeaderMeshState, strings.ToLower(string(state)))
+	}
 	if state == OpStateSteady || state == OpStateDegraded {
 		writeJSONResponse(w, http.StatusOK, map[string]any{
 			"ready":             true,
@@ -282,7 +286,7 @@ func (rt *meshRouter) handleAdminReload(w http.ResponseWriter, r *http.Request) 
 	if len(bytes.TrimSpace(body)) > 0 {
 		newCfg, err = planner.ParseConfig(body)
 	} else if rt.configPath != "" {
-		newCfg, err = planner.LoadConfig(rt.configPath)
+		newCfg, err = planner.LoadConfigWithFragments(rt.configPath, rt.nodeFragments)
 	} else {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
 			"reload_source_missing", "provide mesh.yaml in request body or start serve with --mesh <path>")
@@ -345,6 +349,10 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 	b.WriteString("# HELP magic_box_mesh_rejected_503_total Requests rejected with HTTP 503.\n")
 	b.WriteString("# TYPE magic_box_mesh_rejected_503_total counter\n")
 	fmt.Fprintf(&b, "magic_box_mesh_rejected_503_total %d\n", stats.Rejected503)
+
+	b.WriteString("# HELP magic_box_mesh_rejected_429_total Requests rejected with HTTP 429 due to slice saturation.\n")
+	b.WriteString("# TYPE magic_box_mesh_rejected_429_total counter\n")
+	fmt.Fprintf(&b, "magic_box_mesh_rejected_429_total %d\n", stats.Rejected429)
 
 	b.WriteString("# HELP magic_box_mesh_rejected_413_total Requests rejected with HTTP 413.\n")
 	b.WriteString("# TYPE magic_box_mesh_rejected_413_total counter\n")

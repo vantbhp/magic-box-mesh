@@ -1,0 +1,19 @@
+{
+  "model_name": "muse-glimmer-30b",
+  "timestamp_utc": "2027-01-01T16:28:12Z",
+  "results": {
+    "ifeval": {
+      "prompt_level_strict_acc,none": 0.6044362292051756,
+      "inst_level_strict_acc,none": 0.684652278177458,
+      "prompt_level_loose_acc,none": 0.6081330868761553,
+      "inst_level_loose_acc,none": 0.6882494004796164
+    }
+  },
+  "meta": {
+    "n_samples": 541,
+    "ok_200": 541,
+    "truncated_length": 294,
+    "retries_503": 0,
+    "duration_s": 1411.1
+  }
+}

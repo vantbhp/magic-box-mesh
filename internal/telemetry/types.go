@@ -36,6 +36,7 @@ type SliceMetricsSnapshot struct {
 	ObservedTTFTMs   float64                  `json:"observed_ttft_ms"`
 	ObservedTBTMs    float64                  `json:"observed_tbt_ms"`
 	ObservedAt       time.Time                `json:"observed_at"`
+	ScrapeSeq        uint64                   `json:"scrape_seq,omitempty"`
 	Fresh            bool                     `json:"fresh"`
 	ScrapeOK         bool                     `json:"scrape_ok"`
 	MatchedSeries    int                      `json:"matched_series"`

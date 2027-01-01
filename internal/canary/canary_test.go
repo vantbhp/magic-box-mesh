@@ -127,7 +127,7 @@ func TestCanary_StickyRollbackNoOscillation(t *testing.T) {
 	// Advance fake clock 2 * WindowSec (120s) so all old error samples expire.
 	clock.Advance(120 * time.Second)
 
-	// Send 30 requests including headerOverride="force" — MUST hit canary 0/30 times.
+	// Send 30 requests including headerOverride="force": MUST hit canary 0/30 times.
 	canaryHits := 0
 	for i := 0; i < 30; i++ {
 		override := ""

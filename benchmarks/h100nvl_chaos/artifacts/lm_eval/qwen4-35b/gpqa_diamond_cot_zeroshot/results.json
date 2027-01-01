@@ -1,0 +1,17 @@
+{
+  "model_name": "qwen4-35b",
+  "timestamp_utc": "2027-01-01T16:19:36Z",
+  "results": {
+    "gpqa_diamond_cot_zeroshot": {
+      "exact_match,strict-match": 0.7171717171717171,
+      "exact_match,flexible-extract": 0.7828282828282829
+    }
+  },
+  "meta": {
+    "n_samples": 198,
+    "ok_200": 198,
+    "truncated_length": 49,
+    "retries_503": 0,
+    "duration_s": 285.9
+  }
+}

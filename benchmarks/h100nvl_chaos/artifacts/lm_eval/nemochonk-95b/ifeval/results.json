@@ -1,0 +1,19 @@
+{
+  "model_name": "nemochonk-95b",
+  "timestamp_utc": "2027-01-01T16:56:57Z",
+  "results": {
+    "ifeval": {
+      "prompt_level_strict_acc,none": 0.8262476894639557,
+      "inst_level_strict_acc,none": 0.8621103117505995,
+      "prompt_level_loose_acc,none": 0.8391866913123844,
+      "inst_level_loose_acc,none": 0.8705035971223022
+    }
+  },
+  "meta": {
+    "n_samples": 541,
+    "ok_200": 541,
+    "truncated_length": 112,
+    "retries_503": 0,
+    "duration_s": 310.12
+  }
+}

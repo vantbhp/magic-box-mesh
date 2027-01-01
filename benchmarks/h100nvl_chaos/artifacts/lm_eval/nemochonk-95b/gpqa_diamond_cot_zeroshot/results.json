@@ -1,0 +1,17 @@
+{
+  "model_name": "nemochonk-95b",
+  "timestamp_utc": "2027-01-01T17:03:33Z",
+  "results": {
+    "gpqa_diamond_cot_zeroshot": {
+      "exact_match,strict-match": 0.6212121212121212,
+      "exact_match,flexible-extract": 0.702020202020202
+    }
+  },
+  "meta": {
+    "n_samples": 198,
+    "ok_200": 198,
+    "truncated_length": 77,
+    "retries_503": 0,
+    "duration_s": 266.8
+  }
+}
