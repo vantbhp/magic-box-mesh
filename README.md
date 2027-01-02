@@ -12,9 +12,32 @@
 
 ---
 
+## `v0.1.2-gate2` Live Silicon Proof (`2x NVIDIA H100 NVL`, `9/9 PASS`)
+
+Measured end-to-end on bare-metal `2x NVIDIA H100 NVL` (`187.16 GiB` total HBM, Hopper `sm_90`, `1.0 TiB` Host RAM, `MPS = OFF`) with unmodified `v0.1.2-gate2` release binaries against the `v0.1.1-gate1` baseline. Full raw telemetry and methodology: [`chaos_test_report_v012.md`](benchmarks/h100nvl_chaos/chaos_test_report_v012.md) (`v0.1.2-gate2` A/B chaos proof) and [`chaos_test_report.md`](benchmarks/h100nvl_chaos/chaos_test_report.md) (`v0.1.1-gate1` baseline & `9/9` Tier-2 quality suites).
+
+| Dimension | `v0.1.1-gate1` (Before) | `v0.1.2-gate2` (Live Silicon Proof) |
+| :--- | :--- | :--- |
+| **3-Model Co-Located Stack (~160B)** | Dual fake `node_id` workaround; `--fragment` rejected | **1 single `node_id` (`brev-h100nvl-01`)**: `nemochonk-95b` (`TP=2` vLLM Humming) + `qwen4-35b` (`TP=1` SGLang NVFP4 Marlin + `20.5B` PLE RAM offload) + `muse-glimmer-30b` (`TP=1` SGLang NVFP4); GPU 0 `91.2%` / GPU 1 `94.3%`, `0` OOM, `MPS = OFF`, `8/8` live `MESH-DOC-01..08` PASS |
+| **`SIGSTOP` Zombie-GPU Detection (Phase 4B)** | `34.89s` detection | **`1.07s`** detection (**`32.6x`** faster via `scrape_and_stream_stall`), `0` Thundering Herd, `428/428` sibling `200 OK` |
+| **Hard Kill (`kill -9`) Recovery (Phase 4A)** | `60.02s` dead-wait after `/health 200` | **`0.00s`** dead-wait after `/health 200` (`47.0ms` trip), `0` Thundering Herd, `1,028/1,028` sibling `200 OK` |
+| **Hybrid Mamba Flood (Phase 2B, `qwen4-35b`, `queue_hard_cap=18`)** | `24` `200 OK`, `9,845` `503`, `0` `429`, TTFT P50 `18,592ms` | **`50`** `200 OK` (`2.08x`), **`0`** `503`, **`304`** proactive HTTP `429` (`26.0ms` P50), TTFT P50 **`-37.2%`** (`18,592ms` -> `11,675ms`), `408/408` sibling `200 OK` |
+| **SGLang `cached_tokens` & OSS Security** | `0.0%` JSON `cached_tokens`; `6` `X-MagicBox-*` headers leaked | **`100.0%`** JSON `cached_tokens` (`248/248` Qwen4, `140/140` Muse-Glimmer); Safe-by-Default OSS security **`3/3 PASS`** (`0` leaked `X-MagicBox-*` headers) |
+| **Tier-2 Quality (`9/9` Official Suites via Mesh `:8080`)** | Identical weights and quantization kernels | **`2,709/2,709`** `200 OK`, `0` retries (`IFEval`, `HumanEval`, `HumanEval+`, `GPQA Diamond`): `qwen4-35b` **`90.2%`** HumanEval / **`84.8%`** HumanEval+ / **`78.28%`** GPQA Diamond |
+
+**Quick Try (Zero GPU, Zero Kubernetes):**
+
+```bash
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -o build/magic-box-mesh ./cmd/magic-box-mesh
+./build/magic-box-mesh plan --mesh configs/meshes/flamo_heterogeneous_3vendor.yaml --strict
+./build/magic-box-mesh doctor --mesh configs/meshes/flamo_heterogeneous_3vendor.yaml --mock-env mixed_3vendor_healthy --json
+```
+
+---
+
 ## What's New in `v0.1.2-gate2`
 
-Driven by live 2x NVIDIA H100 NVL chaos stress testing ([Gate-2 Chaos Report](benchmarks/h100nvl_chaos/chaos_test_report.md)) and open-source security hardening ([`SECURITY.md`](SECURITY.md)):
+Driven by live 2x NVIDIA H100 NVL chaos stress testing ([`v0.1.2-gate2` Silicon Proof](benchmarks/h100nvl_chaos/chaos_test_report_v012.md) and [`v0.1.1-gate1` Baseline Report](benchmarks/h100nvl_chaos/chaos_test_report.md)) and open-source security hardening ([`SECURITY.md`](SECURITY.md)):
 
 - **Queue-Depth Admission Control & Distinct HTTP `429`:** Optional `queue_soft_cap` and `queue_hard_cap` (global and per-slice) complement KV hard-cap shedding for hybrid SSM/Mamba engines, returning HTTP `429 Too Many Requests` (`Retry-After: 1`, `rate_limit_error` / `slice_overloaded`, `magic_box_mesh_rejected_429_total`) while keeping HTTP `503` exclusively for `OPEN` breakers or zero healthy backends.
 - **Slow-Burn Latency Routing & Sliding-Window Stall Breaker:** Composite scoring adds optional `w_latency` with `latency_ref_ttft_ms`/`latency_ref_tbt_ms`, per-pool and per-slice `ttft_timeout_ms`/`max_tbt_stall_ms` overrides, rolling TTFT EWMA slow-burn degradation tracking (`degraded` soft routing penalty and optional trip), and `window_zombie_count_to_trip` sliding-window stall detection immune to interleaved successes.
@@ -94,12 +117,12 @@ All three flagship presets under `configs/meshes/` are validated with `magic-box
 
 ## Verification Boundary
 
-We enforce strict empirical separation between offline CPU-only pure-Go verification and live physical multi-vendor silicon telemetry. **Zero unmeasured `tok/s`, hardware TTFT, TPOT, ITL, or speedup multiples are claimed prior to Gate-2 bare-metal silicon execution.**
+We enforce strict empirical separation between offline CPU-only pure-Go verification and live physical multi-vendor silicon telemetry. Every metric reported above is measured directly from live `2x NVIDIA H100 NVL` Gate-2 telemetry; **zero unmeasured metrics are claimed for pending AMD Instinct or AWS Trainium2 silicon runs.**
 
 | Verification Gate | Environment | Status | What Is Verified |
 | :--- | :--- | :--- | :--- |
 | **Gate 1: Pure-Go Offline CI** | CPU-only Linux / macOS (`go 1.24+`, CI pinned `1.27.5`, zero `/dev/nvidia*`, `/dev/kfd`, `/dev/neuron*`, or `/dev/accel*`) | **Verified (`v0.1.2-gate2`)** | Acyclic 4-layer package DAG check; `gofmt`, `go vet`, `golangci-lint` v2; `CGO_ENABLED=1 go test -race -count=1 ./...` across all unit suites and 6 loopback HTTP/SSE E2E scenarios (`TestE2E_KVPrefixAffinity`, `TestE2E_AntiThunderingHerd`, `TestE2E_100StreamSSEIntegrity`, `TestE2E_ZombieGPUTBTCircuitBreaker`, `TestE2E_CanaryAutoRollback`, `TestE2E_CrossVendorPhysicalGuards`) with `0` skipped tests; `CGO_ENABLED=0` static ELF64 cross-compiles (`linux/amd64`, `linux/arm64`) audited for `PT_INTERP == 0` & `PT_DYNAMIC == 0` + `build/SHA256SUMS`; compiled-binary CLI E2E across all 3 flagship presets + 2 negative fixtures; `anti_mockup_check.py`, `check_spdx.py`, `check_clean_room.py`; distroless Docker build & `version` smoke check |
-| **Gate 2: Multi-Vendor Bare-Metal Silicon** | Live NVIDIA Brev (`cuda-magic-box`) + AMD Developer Cloud (`rocm-magic-box`) + AWS EC2 `trn2.48xlarge` (`nki-magic-box`) over Tailscale `100.64.0.0/10` | **NVIDIA 2x H100 NVL Chaos Executed; Multi-Vendor Ongoing** ([Runbook](docs/GATE2_RUNBOOK.md), [H100 NVL Chaos Report](benchmarks/h100nvl_chaos/chaos_test_report.md)) | Live 2x H100 NVL 3-model co-located chaos stress test (`cuda-magic-box` + `magic-box-mesh`) completed and drove `v0.1.2-gate2` fixes (`G1`..`G4`, `G8`); AMD & AWS Trainium2 cross-vendor Tailnet drills pending |
+| **Gate 2: Multi-Vendor Bare-Metal Silicon** | Live NVIDIA Brev (`cuda-magic-box`) + AMD Developer Cloud (`rocm-magic-box`) + AWS EC2 `trn2.48xlarge` (`nki-magic-box`) over Tailscale `100.64.0.0/10` | **NVIDIA `2x H100 NVL` Verified (`v0.1.2-gate2`, `9/9 PASS`); AMD & Trainium2 Pending** ([Runbook](docs/GATE2_RUNBOOK.md), [`v0.1.2` Proof](benchmarks/h100nvl_chaos/chaos_test_report_v012.md), [`v0.1.1` Baseline & Tier-2 Quality](benchmarks/h100nvl_chaos/chaos_test_report.md)) | **Verified (`2x NVIDIA H100 NVL`, `v0.1.2-gate2`):** 3-model (~160B) co-location on `1` single `node_id` (`brev-h100nvl-01`, `MPS = OFF`), `8/8` live `MESH-DOC-01..08`, `9/9` chaos/telemetry/security goals PASS (`1.07s` `SIGSTOP` detect, `0.00s` Hard Kill recovery dead-wait, `0` Thundering Herd, Phase 2B Mamba HTTP `429` shedding, `100.0%` SGLang `cached_tokens`, `3/3` Safe-by-Default security proof), plus `9/9` official Tier-2 quality suites (`2,709/2,709` `200 OK`, `0` retries). **Pending:** AMD Instinct (`rocm-magic-box`) and AWS Trainium2 (`nki-magic-box`) cross-vendor Tailnet Gate-2 drills |
 
 For full system internals, state machines, mathematical proofs, and security controls, see [`docs/architecture.md`](docs/architecture.md).
 
@@ -184,6 +207,13 @@ docker run --rm magic-box-mesh:v0.1.0-gate1 version
 | [**`rocm-magic-box`**](https://github.com/vantbhp/rocm-magic-box) | AMD Instinct `MI300X` / `MI325X` (`gfx942`) & `MI350X` / `MI355X` (`gfx950`) | SGLang + AITER + HIP + XCD (`SPX`/`DPX`/`QPX`/`CPX`) |
 | [**`nki-magic-box`**](https://github.com/vantbhp/nki-magic-box) | AWS Trainium (`trn1` / `trn2` / `trn3`) | NKI + 2D Torus Planner + `neuronx-cc` `.neff` CI |
 | [**`tpu-magic-box`**](https://github.com/vantbhp/tpu-magic-box) | Google Cloud TPU | JAX / Pallas Backend |
+
+---
+
+## Security & Open-Core Trust Boundary
+
+- **Apache-2.0 Open-Source Internal Control Plane:** `magic-box-mesh` is designed for trusted private networks (Tailscale Tailnet `100.64.0.0/10`, WireGuard mesh, or bare-metal VPC/LAN). It ships Safe-by-Default (`network.expose_debug_headers: false`, `routing.trust_internal_routing_headers: false`, `network.require_private_bind: true`, and fail-closed non-loopback admin authentication). See [`SECURITY.md`](SECURITY.md) for deployment controls and vulnerability disclosure.
+- **Commercial Enterprise Edge Boundary:** For internet-facing commercial deployments requiring an external enterprise edge gateway and perimeter controls in front of private bare-metal meshes, see the commercial **VAegis** ecosystem at [https://v-aegis.com](https://v-aegis.com).
 
 ---
 
