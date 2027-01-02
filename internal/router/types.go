@@ -27,21 +27,24 @@ const (
 	maxErrorDrainBytes      int = 16 << 10 // 16 KiB drain bound on non-stalled retry responses
 	maxAdminBodyBytes       int = 64 << 10 // 64 KiB cap on mutating admin POST payloads
 
-	HeaderSessionID      = "X-MagicBox-Session-ID"
-	HeaderVendorPin      = "X-MagicBox-Vendor"
-	HeaderVendorPinAlias = "X-MBM-Vendor"
-	HeaderCanary         = "X-MagicBox-Canary"
-	HeaderShadow         = canary.ShadowHeaderName
-	HeaderAdminAPIKey    = "X-Admin-API-Key" //nolint:gosec // HTTP header name constant, not a credential.
-	HeaderMeshState      = "X-MagicBox-Mesh-State"
-	HeaderSelectedNode   = "X-MagicBox-Node"
-	HeaderSelectedPool   = "X-MagicBox-Pool"
-	HeaderSelectedSlice  = "X-MagicBox-Slice"
-	HeaderSelectedVendor = "X-MagicBox-Vendor"
-	HeaderSLATier        = "X-MagicBox-SLA"
-	HeaderSLATierAlias   = "X-MagicBox-SLA-Tier"
-	HeaderServingRole    = "X-MagicBox-Serving-Role"
-	HeaderCanaryRole     = "X-MagicBox-Canary-Role"
+	HeaderSessionID       = "X-MagicBox-Session-ID"
+	HeaderVendorPin       = "X-MagicBox-Vendor"
+	HeaderVendorPinAlias  = "X-MBM-Vendor"
+	HeaderCanary          = "X-MagicBox-Canary"
+	HeaderShadow          = canary.ShadowHeaderName
+	HeaderAdminAPIKey     = "X-Admin-API-Key" //nolint:gosec // HTTP header name constant, not a credential.
+	HeaderMeshState       = "X-MagicBox-Mesh-State"
+	HeaderSelectedNode    = "X-MagicBox-Node"
+	HeaderSelectedPool    = "X-MagicBox-Pool"
+	HeaderSelectedSlice   = "X-MagicBox-Slice"
+	HeaderSelectedVendor  = "X-MagicBox-Vendor"
+	HeaderSLATier         = "X-MagicBox-SLA"
+	HeaderSLATierAlias    = "X-MagicBox-SLA-Tier"
+	HeaderServingRole     = "X-MagicBox-Serving-Role"
+	HeaderCanaryRole      = "X-MagicBox-Canary-Role"
+	HeaderTenantNamespace = "X-MagicBox-Tenant-Namespace"
+	HeaderStrictModel     = "X-MagicBox-Strict-Model"
+	HeaderFallbackModel   = "X-MagicBox-Fallback-Model"
 )
 
 // Sentinel errors returned by router construction and SSE stream parsing.
@@ -57,6 +60,7 @@ type BlockHash [16]byte
 // PrefixIndex is a 64-shard bounded LRU-TTL prefix cache with O(1) generation invalidation.
 type PrefixIndex interface {
 	ExtractKeys(endpointKind, modelID string, reqBody []byte) []BlockHash
+	ExtractKeysWithNamespace(tenantNS, endpointKind, modelID string, reqBody []byte) []BlockHash
 	Lookup(keys []BlockHash, candidateSliceIDs []string) map[string]float64
 	Record(sliceID string, keys []BlockHash)
 	EvictKeysForSlice(sliceID string, keys []BlockHash)
@@ -102,14 +106,16 @@ type ScoredCandidate struct {
 
 // ProxyStats exposes live atomic counters for data-plane proxying and safety rejections.
 type ProxyStats struct {
-	TotalRequests       int64 `json:"total_requests"`
-	ActiveStreams       int64 `json:"active_streams"`
-	PreFirstByteRetries int64 `json:"pre_first_byte_retries"`
-	PostFirstByteAborts int64 `json:"post_first_byte_aborts"`
-	ClientCancellations int64 `json:"client_cancellations"`
-	Rejected503         int64 `json:"rejected_503"`
-	Rejected429         int64 `json:"rejected_429"`
-	Rejected413         int64 `json:"rejected_413"`
+	TotalRequests       int64            `json:"total_requests"`
+	ActiveStreams       int64            `json:"active_streams"`
+	PreFirstByteRetries int64            `json:"pre_first_byte_retries"`
+	PostFirstByteAborts int64            `json:"post_first_byte_aborts"`
+	ClientCancellations int64            `json:"client_cancellations"`
+	Rejected503         int64            `json:"rejected_503"`
+	Rejected429         int64            `json:"rejected_429"`
+	Rejected413         int64            `json:"rejected_413"`
+	ModelFallbacks      int64            `json:"model_fallbacks"`
+	PriorityShed429     map[string]int64 `json:"priority_shed_429,omitempty"`
 }
 
 // Router serves the physically isolated Data Plane and Admin Plane HTTP handlers.
@@ -128,16 +134,17 @@ type Router interface {
 
 // Dependencies wires Layer-0/Layer-1 collaborators and optional test hooks into NewRouter.
 type Dependencies struct {
-	Config        *planner.MeshConfig
-	ConfigPath    string   // Optional: mesh.yaml path used by POST /admin/v1/reload with empty body
-	NodeFragments []string // Optional: --node-fragment paths merged with ConfigPath on reload
-	Metrics       telemetry.MetricsStore
-	Breakers      breaker.BreakerController
-	Canaries      canary.CanaryController
-	Prefix        PrefixIndex                 // Optional: defaults to NewShardedPrefixIndex
-	Transport     *http.Transport             // Optional: defaults to tuned streaming Transport (DisableCompression: true)
-	Clock         func() time.Time            // Optional: defaults to time.Now
-	RandIntN      func(int) int               // Optional: deterministic P2C injection for tests
-	EnvLookup     func(string) (string, bool) // Optional: defaults to os.LookupEnv
-	PrefixSeed    []byte                      // Optional: deterministic prefix hash seed for tests
+	Config             *planner.MeshConfig
+	ConfigPath         string   // Optional: mesh.yaml path used by POST /admin/v1/reload with empty body
+	NodeFragments      []string // Optional: --node-fragment paths merged with ConfigPath on reload
+	Metrics            telemetry.MetricsStore
+	Breakers           breaker.BreakerController
+	Canaries           canary.CanaryController
+	Prefix             PrefixIndex                 // Optional: defaults to NewShardedPrefixIndex
+	Transport          *http.Transport             // Optional: defaults to tuned streaming Transport (DisableCompression: true)
+	Clock              func() time.Time            // Optional: defaults to time.Now
+	RandIntN           func(int) int               // Optional: deterministic P2C injection for tests
+	EnvLookup          func(string) (string, bool) // Optional: defaults to os.LookupEnv
+	PrefixSeed         []byte                      // Optional: deterministic prefix hash seed for tests
+	OnSliceSleepChange func(sliceID string, sleeping bool)
 }

@@ -21,8 +21,9 @@ import (
 )
 
 type gate2FakeMetricsStore struct {
-	snaps    map[string]telemetry.SliceMetricsSnapshot
-	inFlight map[string]int64
+	snaps         map[string]telemetry.SliceMetricsSnapshot
+	inFlight      map[string]int64
+	prefillTokens map[string]int64
 }
 
 func (f *gate2FakeMetricsStore) Get(sliceID string) (telemetry.SliceMetricsSnapshot, bool) {
@@ -60,6 +61,22 @@ func (f *gate2FakeMetricsStore) DecInFlight(sliceID string) int64 {
 		f.inFlight[sliceID]--
 	}
 	return f.inFlight[sliceID]
+}
+
+func (f *gate2FakeMetricsStore) LocalPrefillTokensInFlight(sliceID string) int64 {
+	return f.prefillTokens[sliceID]
+}
+
+func (f *gate2FakeMetricsStore) AddPrefillTokensInFlight(sliceID string, delta int64) int64 {
+	if f.prefillTokens == nil {
+		f.prefillTokens = map[string]int64{}
+	}
+	next := f.prefillTokens[sliceID] + delta
+	if next < 0 {
+		next = 0
+	}
+	f.prefillTokens[sliceID] = next
+	return next
 }
 
 func (f *gate2FakeMetricsStore) ObserveProxyLatency(sliceID string, ttftMs, tbtMs float64) {

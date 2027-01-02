@@ -35,25 +35,124 @@ var defaultCostTierScores = map[planner.CostTier]float64{
 	planner.CostFlagship:  1.00,
 }
 
+type effectiveLaneRatios struct {
+	lane            planner.SLATier
+	kvCapRatio      float64
+	queueCapRatio   float64
+	prefillCapRatio float64
+	active          bool
+}
+
+func resolvePriorityLaneRatios(pl *planner.PriorityLanesConfig, tier planner.SLATier) effectiveLaneRatios {
+	if tier == "" {
+		tier = planner.SLAStandard
+	}
+	res := effectiveLaneRatios{
+		lane:            tier,
+		kvCapRatio:      1.0,
+		queueCapRatio:   1.0,
+		prefillCapRatio: 1.0,
+		active:          false,
+	}
+	if pl == nil {
+		return res
+	}
+	if !pl.Enabled && pl.Realtime == nil && pl.Standard == nil && pl.Batch == nil {
+		return res
+	}
+
+	res.active = true
+	var defaultRatio float64
+	var budget *planner.PriorityLaneBudget
+	switch tier {
+	case planner.SLARealtime:
+		defaultRatio = 1.0
+		budget = pl.Realtime
+	case planner.SLABatch:
+		defaultRatio = 0.75
+		budget = pl.Batch
+	default:
+		defaultRatio = 0.90
+		budget = pl.Standard
+	}
+
+	res.kvCapRatio = defaultRatio
+	res.queueCapRatio = defaultRatio
+	res.prefillCapRatio = defaultRatio
+	if budget != nil {
+		if isFinite(budget.KVCapRatio) && budget.KVCapRatio > 0 && budget.KVCapRatio <= 1.0 {
+			res.kvCapRatio = budget.KVCapRatio
+		}
+		if isFinite(budget.QueueCapRatio) && budget.QueueCapRatio > 0 && budget.QueueCapRatio <= 1.0 {
+			res.queueCapRatio = budget.QueueCapRatio
+		}
+		if isFinite(budget.PrefillCapRatio) && budget.PrefillCapRatio > 0 && budget.PrefillCapRatio <= 1.0 {
+			res.prefillCapRatio = budget.PrefillCapRatio
+		}
+	}
+	return res
+}
+
+func scalePositiveCap(capVal int, ratio float64, active bool) int {
+	if capVal <= 0 || !active {
+		return capVal
+	}
+	scaled := int(math.Floor(float64(capVal) * ratio))
+	if scaled < 1 {
+		scaled = 1
+	}
+	return scaled
+}
+
+func effectiveSlicePrefillCaps(sl planner.SliceConfig, norm planner.NormalizationConfig, laneRatios effectiveLaneRatios) (softCap, hardCap int) {
+	softCap = sl.PrefillTokensSoftCap
+	if softCap <= 0 {
+		softCap = norm.PrefillTokensSoftCap
+	}
+	hardCap = sl.MaxPrefillTokensInFlight
+	if hardCap <= 0 {
+		hardCap = norm.MaxPrefillTokensInFlight
+	}
+	softCap = scalePositiveCap(softCap, laneRatios.prefillCapRatio, laneRatios.active)
+	hardCap = scalePositiveCap(hardCap, laneRatios.prefillCapRatio, laneRatios.active)
+	if softCap > 0 && hardCap > 0 && softCap > hardCap {
+		softCap = hardCap
+	}
+	return softCap, hardCap
+}
+
+type scoreOptions struct {
+	breakers       breaker.BreakerController
+	residency      *ResidencyManager
+	estPrefillToks int64
+	laneRatios     effectiveLaneRatios
+}
+
 type candidateTelemetry struct {
-	cand           Candidate
-	effectiveQueue float64
-	scrapedWaiting float64
-	kvUsage        float64
-	hasKV          bool
-	observedTTFTMs float64
-	observedTBTMs  float64
-	degraded       bool
-	queueSoftCap   int
-	queueHardCap   int
-	saturated      bool
-	rejectReason   string
-	satRatio       float64
+	cand                 Candidate
+	effectiveQueue       float64
+	scrapedWaiting       float64
+	kvUsage              float64
+	hasKV                bool
+	observedTTFTMs       float64
+	observedTBTMs        float64
+	degraded             bool
+	queueSoftCap         int
+	queueHardCap         int
+	prefillSoftCap       int
+	prefillHardCap       int
+	currentPrefillTokens int64
+	estPrefillTokens     int64
+	prefillSaturated     bool
+	saturated            bool
+	rejectReason         string
+	satRatio             float64
 }
 
 type scoreEvaluation struct {
-	scored    []ScoredCandidate
-	saturated []ScoredCandidate
+	scored          []ScoredCandidate
+	saturated       []ScoredCandidate
+	mustFailFast429 bool
 }
 
 // ScoreCandidates evaluates the composite routing score:
@@ -70,18 +169,18 @@ func ScoreCandidates(
 	norm planner.NormalizationConfig,
 	now time.Time,
 ) []ScoredCandidate {
-	eval := scoreCandidatesDetailed(candidates, prefixScores, metrics, nil, weights, norm, now)
+	eval := scoreCandidatesWithOptions(candidates, prefixScores, metrics, weights, norm, now, scoreOptions{})
 	return eval.scored
 }
 
-func scoreCandidatesDetailed(
+func scoreCandidatesWithOptions(
 	candidates []Candidate,
 	prefixScores map[string]float64,
 	metrics telemetry.MetricsStore,
-	breakers breaker.BreakerController,
 	weights planner.ScoreWeights,
 	norm planner.NormalizationConfig,
 	now time.Time,
+	opts scoreOptions,
 ) scoreEvaluation {
 	if len(candidates) == 0 {
 		return scoreEvaluation{}
@@ -109,6 +208,10 @@ func scoreCandidatesDetailed(
 			kvHardCap = defaultKVHardCap
 		}
 	}
+	if opts.laneRatios.active {
+		kvSoftCap = clamp01(kvSoftCap * opts.laneRatios.kvCapRatio)
+		kvHardCap = clamp01(kvHardCap * opts.laneRatios.kvCapRatio)
+	}
 
 	maxQueueDefault := norm.MaxQueueRef
 	if maxQueueDefault <= 0 {
@@ -124,14 +227,23 @@ func scoreCandidatesDetailed(
 		refTBT = defaultLatencyRefTBTMs
 	}
 
+	estPrefill := max(int64(0), opts.estPrefillToks)
+
 	allTelemetry := make([]candidateTelemetry, 0, len(candidates))
 	eligible := make([]candidateTelemetry, 0, len(candidates))
 	saturatedList := make([]candidateTelemetry, 0)
+	anyPrefillSaturated := false
 
 	for _, cand := range candidates {
 		sliceID := cand.Slice.SliceID
 
+		// Exclude non-ACTIVE residency slices (DRAINING, SLEEPING_L1, SLEEPING_L2, WAKING, COLD).
+		if opts.residency != nil && !opts.residency.IsActive(sliceID) {
+			continue
+		}
+
 		var localInFlight float64
+		var currentPrefillTokens int64
 		var snap telemetry.SliceMetricsSnapshot
 		var hasSnap bool
 		var fresh bool
@@ -141,6 +253,7 @@ func scoreCandidatesDetailed(
 			if li > 0 {
 				localInFlight = float64(li)
 			}
+			currentPrefillTokens = max(int64(0), metrics.LocalPrefillTokensInFlight(sliceID))
 			snap, hasSnap = metrics.Get(sliceID)
 			if hasSnap {
 				if now.IsZero() {
@@ -183,8 +296,8 @@ func scoreCandidatesDetailed(
 		}
 
 		degraded := false
-		if breakers != nil {
-			if st, ok := breakers.Status(sliceID); ok && st.Degraded {
+		if opts.breakers != nil {
+			if st, ok := opts.breakers.Status(sliceID); ok && st.Degraded {
 				degraded = true
 			}
 		}
@@ -197,20 +310,39 @@ func scoreCandidatesDetailed(
 		if qHard <= 0 {
 			qHard = norm.QueueHardCap
 		}
+		qSoft = scalePositiveCap(qSoft, opts.laneRatios.queueCapRatio, opts.laneRatios.active)
+		qHard = scalePositiveCap(qHard, opts.laneRatios.queueCapRatio, opts.laneRatios.active)
+		if qSoft > 0 && qHard > 1 && qSoft >= qHard {
+			qSoft = qHard - 1
+		}
+
+		pfSoft, pfHard := effectiveSlicePrefillCaps(cand.Slice, norm, opts.laneRatios)
 
 		kvSat := hasKV && kvUsage >= kvHardCap
 		qForCap := math.Max(scrapedWaiting, effectiveQueue)
 		qSat := qHard > 0 && (scrapedWaiting >= float64(qHard) || effectiveQueue >= float64(qHard))
-		saturated := kvSat || qSat
+		pfSat := pfHard > 0 && currentPrefillTokens+estPrefill > int64(pfHard)
+		saturated := kvSat || qSat || pfSat
+		if pfSat {
+			anyPrefillSaturated = true
+		}
 
 		rejectReason := ""
 		switch {
+		case kvSat && qSat && pfSat:
+			rejectReason = "kv_queue_and_prefill_hard_cap"
 		case kvSat && qSat:
 			rejectReason = "kv_and_queue_hard_cap"
+		case kvSat && pfSat:
+			rejectReason = "kv_and_prefill_hard_cap"
+		case qSat && pfSat:
+			rejectReason = "queue_and_prefill_hard_cap"
 		case kvSat:
 			rejectReason = "kv_hard_cap"
 		case qSat:
 			rejectReason = "queue_hard_cap"
+		case pfSat:
+			rejectReason = "prefill_token_hard_cap"
 		}
 
 		satRatio := 0.0
@@ -223,21 +355,32 @@ func scoreCandidatesDetailed(
 				satRatio = qRatio
 			}
 		}
+		if pfHard > 0 {
+			pfRatio := float64(currentPrefillTokens+estPrefill) / float64(pfHard)
+			if pfRatio > satRatio {
+				satRatio = pfRatio
+			}
+		}
 
 		ct := candidateTelemetry{
-			cand:           cand,
-			effectiveQueue: effectiveQueue,
-			scrapedWaiting: scrapedWaiting,
-			kvUsage:        kvUsage,
-			hasKV:          hasKV,
-			observedTTFTMs: observedTTFT,
-			observedTBTMs:  observedTBT,
-			degraded:       degraded,
-			queueSoftCap:   qSoft,
-			queueHardCap:   qHard,
-			saturated:      saturated,
-			rejectReason:   rejectReason,
-			satRatio:       satRatio,
+			cand:                 cand,
+			effectiveQueue:       effectiveQueue,
+			scrapedWaiting:       scrapedWaiting,
+			kvUsage:              kvUsage,
+			hasKV:                hasKV,
+			observedTTFTMs:       observedTTFT,
+			observedTBTMs:        observedTBT,
+			degraded:             degraded,
+			queueSoftCap:         qSoft,
+			queueHardCap:         qHard,
+			prefillSoftCap:       pfSoft,
+			prefillHardCap:       pfHard,
+			currentPrefillTokens: currentPrefillTokens,
+			estPrefillTokens:     estPrefill,
+			prefillSaturated:     pfSat,
+			saturated:            saturated,
+			rejectReason:         rejectReason,
+			satRatio:             satRatio,
 		}
 		allTelemetry = append(allTelemetry, ct)
 		if saturated {
@@ -249,13 +392,18 @@ func scoreCandidatesDetailed(
 
 	scoredSaturated := scoreSubset(saturatedList, prefixScores, wCache, wQueue, wCost, wLatency, kvSoftCap, kvHardCap, maxQueueDefault, refTTFT, refTBT, norm)
 
-	// Hard-cap saturation fallback: fail fast if configured, otherwise degrade
-	// gracefully to the least-saturated subset.
+	laneShedding := opts.laneRatios.active &&
+		(opts.laneRatios.kvCapRatio < 1.0 || opts.laneRatios.queueCapRatio < 1.0 || opts.laneRatios.prefillCapRatio < 1.0)
+	mustFailFast := norm.FailFastOnAllSaturated || anyPrefillSaturated || laneShedding
+
+	// Hard-cap saturation fallback: fail fast if configured (or when prefill cap / lower-priority
+	// lane shedding triggered), otherwise degrade gracefully to the least-saturated subset.
 	if len(eligible) == 0 {
-		if norm.FailFastOnAllSaturated {
+		if mustFailFast {
 			return scoreEvaluation{
-				scored:    nil,
-				saturated: scoredSaturated,
+				scored:          nil,
+				saturated:       scoredSaturated,
+				mustFailFast429: true,
 			}
 		}
 		eligible = selectLeastSaturatedSubset(allTelemetry)
@@ -263,8 +411,9 @@ func scoreCandidatesDetailed(
 
 	scoredEligible := scoreSubset(eligible, prefixScores, wCache, wQueue, wCost, wLatency, kvSoftCap, kvHardCap, maxQueueDefault, refTTFT, refTBT, norm)
 	return scoreEvaluation{
-		scored:    scoredEligible,
-		saturated: scoredSaturated,
+		scored:          scoredEligible,
+		saturated:       scoredSaturated,
+		mustFailFast429: mustFailFast,
 	}
 }
 
@@ -381,7 +530,19 @@ func scoreSubset(
 			}
 		}
 
-		normQueueDepth := math.Max(baseQueue, math.Max(uRamp, qRamp))
+		pfRamp := 0.0
+		projectedPrefill := float64(ct.currentPrefillTokens + ct.estPrefillTokens)
+		if ct.prefillSoftCap > 0 && projectedPrefill >= float64(ct.prefillSoftCap) {
+			if ct.prefillHardCap > ct.prefillSoftCap {
+				frac := clamp01((projectedPrefill - float64(ct.prefillSoftCap)) / float64(ct.prefillHardCap-ct.prefillSoftCap))
+				pfRamp = 0.5 + 0.5*frac
+			} else {
+				frac := clamp01((projectedPrefill - float64(ct.prefillSoftCap)) / float64(ct.prefillSoftCap))
+				pfRamp = 0.5 + 0.5*frac
+			}
+		}
+
+		normQueueDepth := math.Max(baseQueue, math.Max(uRamp, math.Max(qRamp, pfRamp)))
 
 		normCost := 0.0
 		if boundsValid {

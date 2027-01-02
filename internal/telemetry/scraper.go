@@ -74,9 +74,11 @@ type scrapeTarget struct {
 }
 
 type sliceEntry struct {
-	inFlight atomic.Int64
-	adapter  planner.TelemetryAdapter
-	snap     SliceMetricsSnapshot
+	inFlight              atomic.Int64
+	prefillTokensInFlight atomic.Int64
+	sleeping              atomic.Bool
+	adapter               planner.TelemetryAdapter
+	snap                  SliceMetricsSnapshot
 
 	// Rolling prefix cache counter tracking (protected by Scraper.mu).
 	scrapeSeq       uint64
@@ -212,6 +214,9 @@ func NewScraper(cfg planner.TelemetryConfig, pools []planner.PoolConfig, opts ..
 				snap:            newEmptySnapshot(sl.SliceID, pool.PoolID, adapter),
 				lastRollingRate: -1.0,
 			}
+			if sl.ResidencyPolicy == planner.ResidencyWarmStandbyL1 || sl.ResidencyPolicy == planner.ResidencyColdStandbyL2 {
+				entry.sleeping.Store(true)
+			}
 			s.slices[sl.SliceID] = entry
 
 			if adapter == planner.AdapterPassiveOnly {
@@ -301,11 +306,15 @@ func (s *Scraper) SyncPools(cfg planner.TelemetryConfig, pools []planner.PoolCon
 				adapter = planner.AdapterPassiveOnly
 			}
 			if _, exists := s.slices[sl.SliceID]; !exists {
-				s.slices[sl.SliceID] = &sliceEntry{
+				entry := &sliceEntry{
 					adapter:         adapter,
 					snap:            newEmptySnapshot(sl.SliceID, pool.PoolID, adapter),
 					lastRollingRate: -1.0,
 				}
+				if sl.ResidencyPolicy == planner.ResidencyWarmStandbyL1 || sl.ResidencyPolicy == planner.ResidencyColdStandbyL2 {
+					entry.sleeping.Store(true)
+				}
+				s.slices[sl.SliceID] = entry
 			}
 			if adapter == planner.AdapterPassiveOnly || existingTargets[sl.SliceID] {
 				continue
@@ -463,6 +472,8 @@ func (s *Scraper) Get(sliceID string) (SliceMetricsSnapshot, bool) {
 		return SliceMetricsSnapshot{}, false
 	}
 	snap := entry.snap
+	snap.LocalInFlight = entry.inFlight.Load()
+	snap.LocalPrefillTokensInFlight = entry.prefillTokensInFlight.Load()
 	snap.Fresh = s.isFreshEntry(entry, now)
 	s.mu.RUnlock()
 	return snap, true
@@ -475,6 +486,8 @@ func (s *Scraper) SnapshotAll() map[string]SliceMetricsSnapshot {
 	out := make(map[string]SliceMetricsSnapshot, len(s.slices))
 	for id, entry := range s.slices {
 		snap := entry.snap
+		snap.LocalInFlight = entry.inFlight.Load()
+		snap.LocalPrefillTokensInFlight = entry.prefillTokensInFlight.Load()
 		snap.Fresh = s.isFreshEntry(entry, now)
 		out[id] = snap
 	}
@@ -529,6 +542,66 @@ func (s *Scraper) DecInFlight(sliceID string) int64 {
 			return cur - 1
 		}
 	}
+}
+
+// LocalPrefillTokensInFlight returns the proxy's current atomic prefill token count in flight for sliceID.
+func (s *Scraper) LocalPrefillTokensInFlight(sliceID string) int64 {
+	s.mu.RLock()
+	entry, ok := s.slices[sliceID]
+	s.mu.RUnlock()
+	if !ok {
+		return 0
+	}
+	return entry.prefillTokensInFlight.Load()
+}
+
+// AddPrefillTokensInFlight atomically adjusts prefill tokens in flight for sliceID,
+// clamping at zero so releases never underflow below zero.
+func (s *Scraper) AddPrefillTokensInFlight(sliceID string, delta int64) int64 {
+	if delta == 0 {
+		return s.LocalPrefillTokensInFlight(sliceID)
+	}
+	if delta > 0 {
+		entry := s.getOrCreateEntry(sliceID)
+		return entry.prefillTokensInFlight.Add(delta)
+	}
+	s.mu.RLock()
+	entry, ok := s.slices[sliceID]
+	s.mu.RUnlock()
+	if !ok {
+		return 0
+	}
+	for {
+		cur := entry.prefillTokensInFlight.Load()
+		next := cur + delta
+		if next < 0 {
+			next = 0
+		}
+		if cur == next {
+			return next
+		}
+		if entry.prefillTokensInFlight.CompareAndSwap(cur, next) {
+			return next
+		}
+	}
+}
+
+// SetSliceSleeping marks sliceID as sleeping or awake so sleeping slices are skipped
+// cleanly during background scrapes without accumulating scrape-failure penalties.
+func (s *Scraper) SetSliceSleeping(sliceID string, sleeping bool) {
+	entry := s.getOrCreateEntry(sliceID)
+	entry.sleeping.Store(sleeping)
+}
+
+// IsSliceSleeping reports whether sliceID is currently marked sleeping on the scraper.
+func (s *Scraper) IsSliceSleeping(sliceID string) bool {
+	s.mu.RLock()
+	entry, ok := s.slices[sliceID]
+	s.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return entry.sleeping.Load()
 }
 
 // ObserveProxyLatency updates exponentially smoothed TTFT and TBT latency observations (in ms).
@@ -608,7 +681,7 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target *scrapeTarget) {
 	target.scrapeMu.Lock()
 	defer target.scrapeMu.Unlock()
 
-	if ctx.Err() != nil || s.baseCtx.Err() != nil {
+	if ctx.Err() != nil || s.baseCtx.Err() != nil || s.IsSliceSleeping(target.sliceID) {
 		return
 	}
 
@@ -683,6 +756,10 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target *scrapeTarget) {
 		}
 		s.slices[target.sliceID] = entry
 	}
+	if entry.sleeping.Load() {
+		s.mu.Unlock()
+		return
+	}
 
 	// Preserve proxy-observed latencies across scrapes.
 	entry.scrapeSeq++
@@ -751,6 +828,8 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target *scrapeTarget) {
 
 	entry.snap = parsed
 	snapCopy := parsed
+	snapCopy.LocalInFlight = entry.inFlight.Load()
+	snapCopy.LocalPrefillTokensInFlight = entry.prefillTokensInFlight.Load()
 	cb := s.onSnapshot
 	s.mu.Unlock()
 
@@ -771,6 +850,10 @@ func (s *Scraper) recordFailure(target *scrapeTarget, errMsg string, resetToPass
 			lastRollingRate: -1.0,
 		}
 		s.slices[target.sliceID] = entry
+	}
+	if entry.sleeping.Load() {
+		s.mu.Unlock()
+		return
 	}
 
 	entry.scrapeSeq++
@@ -794,6 +877,8 @@ func (s *Scraper) recordFailure(target *scrapeTarget, errMsg string, resetToPass
 	}
 
 	snapCopy := entry.snap
+	snapCopy.LocalInFlight = entry.inFlight.Load()
+	snapCopy.LocalPrefillTokensInFlight = entry.prefillTokensInFlight.Load()
 	cb := s.onSnapshot
 	s.mu.Unlock()
 

@@ -7,7 +7,7 @@ import "fmt"
 
 // Injected at build time via -ldflags="-X ...".
 var (
-	Version   = "v0.1.2-gate2"
+	Version   = "v0.1.3-gate1"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )

@@ -29,17 +29,19 @@ import (
 
 // fakeMetricsStore provides deterministic in-memory MetricsStore control for unit tests.
 type fakeMetricsStore struct {
-	mu       sync.RWMutex
-	snaps    map[string]telemetry.SliceMetricsSnapshot
-	inFlight map[string]int64
-	fresh    map[string]bool
+	mu            sync.RWMutex
+	snaps         map[string]telemetry.SliceMetricsSnapshot
+	inFlight      map[string]int64
+	prefillTokens map[string]int64
+	fresh         map[string]bool
 }
 
 func newFakeMetricsStore() *fakeMetricsStore {
 	return &fakeMetricsStore{
-		snaps:    make(map[string]telemetry.SliceMetricsSnapshot),
-		inFlight: make(map[string]int64),
-		fresh:    make(map[string]bool),
+		snaps:         make(map[string]telemetry.SliceMetricsSnapshot),
+		inFlight:      make(map[string]int64),
+		prefillTokens: make(map[string]int64),
+		fresh:         make(map[string]bool),
 	}
 }
 
@@ -95,6 +97,26 @@ func (f *fakeMetricsStore) DecInFlight(sliceID string) int64 {
 		f.inFlight[sliceID] = 0
 	}
 	return f.inFlight[sliceID]
+}
+
+func (f *fakeMetricsStore) LocalPrefillTokensInFlight(sliceID string) int64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.prefillTokens[sliceID]
+}
+
+func (f *fakeMetricsStore) AddPrefillTokensInFlight(sliceID string, delta int64) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prefillTokens == nil {
+		f.prefillTokens = make(map[string]int64)
+	}
+	next := f.prefillTokens[sliceID] + delta
+	if next < 0 {
+		next = 0
+	}
+	f.prefillTokens[sliceID] = next
+	return next
 }
 
 func (f *fakeMetricsStore) ObserveProxyLatency(sliceID string, ttftMs, tbtMs float64) {

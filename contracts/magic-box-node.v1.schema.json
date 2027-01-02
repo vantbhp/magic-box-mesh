@@ -99,6 +99,40 @@
         "gcp_tpu_slice"
       ]
     },
+    "ResidencyPolicy": {
+      "type": "string",
+      "enum": ["active", "warm_standby_l1", "cold_standby_l2"]
+    },
+    "SleepBackend": {
+      "type": "string",
+      "enum": ["vllm_sleep", "sglang_memory_saver", "none"]
+    },
+    "SleepModeConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "backend": { "$ref": "#/$defs/SleepBackend" },
+        "default_level": { "type": "integer", "enum": [1, 2] },
+        "admin_key_env": { "type": "string" }
+      }
+    },
+    "PriorityLaneBudget": {
+      "type": "object",
+      "properties": {
+        "kv_cap_ratio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "queue_cap_ratio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "prefill_cap_ratio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+      }
+    },
+    "PriorityLanesConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "realtime": { "$ref": "#/$defs/PriorityLaneBudget" },
+        "standard": { "$ref": "#/$defs/PriorityLaneBudget" },
+        "batch": { "$ref": "#/$defs/PriorityLaneBudget" }
+      }
+    },
     "FabricDomainConfig": {
       "type": "object",
       "required": ["domain_id", "vendor", "interconnect_kind", "collective_stack", "scope", "node_ids"],
@@ -142,6 +176,8 @@
         "arch": { "type": "string", "minLength": 1 },
         "device_count": { "type": "integer", "minimum": 1 },
         "hbm_gib_per_device": { "type": "number", "exclusiveMinimum": 0 },
+        "host_ram_gib": { "type": "number", "exclusiveMinimum": 0 },
+        "host_ram_reserve_gib": { "type": "number", "minimum": 0 },
         "fabric_domain_id": { "type": "string", "minLength": 1 },
         "tailscale_ip": { "type": "string" },
         "ssh_host": { "type": "string" },
@@ -196,6 +232,11 @@
         "max_queue_ref": { "type": "integer", "minimum": 0 },
         "queue_soft_cap": { "type": "integer", "minimum": 0 },
         "queue_hard_cap": { "type": "integer", "minimum": 0 },
+        "prefill_tokens_soft_cap": { "type": "integer", "minimum": 0 },
+        "max_prefill_tokens_in_flight": { "type": "integer", "minimum": 0 },
+        "residency_policy": { "$ref": "#/$defs/ResidencyPolicy" },
+        "host_ram_offload_gib": { "type": "number", "minimum": 0 },
+        "sleep_mode": { "$ref": "#/$defs/SleepModeConfig" },
         "ttft_timeout_ms": { "type": "integer", "minimum": 0 },
         "max_tbt_stall_ms": { "type": "integer", "minimum": 0 },
         "weight": { "type": "integer", "minimum": 0 },
@@ -294,6 +335,10 @@
           "minItems": 1,
           "items": { "type": "string", "minLength": 1 }
         },
+        "fallback_models": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "api_protocols": {
           "type": "array",
           "minItems": 1,
@@ -349,7 +394,20 @@
         "kind": { "const": "MeshConfig" },
         "metadata": { "type": "object" },
         "network": { "type": "object" },
-        "routing": { "type": "object" },
+        "routing": {
+          "type": "object",
+          "properties": {
+            "allow_model_fallback": { "type": "boolean" },
+            "priority_lanes": { "$ref": "#/$defs/PriorityLanesConfig" },
+            "normalization": {
+              "type": "object",
+              "properties": {
+                "prefill_tokens_soft_cap": { "type": "integer", "minimum": 0 },
+                "max_prefill_tokens_in_flight": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
         "telemetry": { "type": "object" },
         "circuit_breaker": { "type": "object" },
         "canary": { "type": "object" },

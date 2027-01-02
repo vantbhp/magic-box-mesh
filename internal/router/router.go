@@ -42,6 +42,10 @@ type proxyStatsCounters struct {
 	rejected503         atomic.Int64
 	rejected429         atomic.Int64
 	rejected413         atomic.Int64
+	modelFallbacks      atomic.Int64
+	shed429Realtime     atomic.Int64
+	shed429Standard     atomic.Int64
+	shed429Batch        atomic.Int64
 }
 
 // routingSnapshot is an immutable snapshot of the active MeshConfig and all
@@ -78,20 +82,26 @@ type canarySyncer interface {
 	SyncConfig(cfg planner.CanaryConfig)
 }
 
+type sliceSleepSetter interface {
+	SetSliceSleeping(sliceID string, sleeping bool)
+}
+
 type meshRouter struct {
 	snap          atomic.Pointer[routingSnapshot]
 	configPath    string
 	nodeFragments []string
 
-	metrics    telemetry.MetricsStore
-	breakers   breaker.BreakerController
-	canaries   canary.CanaryController
-	prefix     PrefixIndex
-	httpClient *http.Client
-	transport  *http.Transport
-	clock      func() time.Time
-	randIntN   func(int) int
-	envLookup  func(string) (string, bool)
+	metrics            telemetry.MetricsStore
+	breakers           breaker.BreakerController
+	canaries           canary.CanaryController
+	residency          *ResidencyManager
+	onSliceSleepChange func(sliceID string, sleeping bool)
+	prefix             PrefixIndex
+	httpClient         *http.Client
+	transport          *http.Transport
+	clock              func() time.Time
+	randIntN           func(int) int
+	envLookup          func(string) (string, bool)
 
 	// Per-model admission mutexes preserved across hot-reload snapshots.
 	admissionMapMu sync.RWMutex
@@ -203,23 +213,29 @@ func NewRouter(deps Dependencies) (Router, error) {
 		fragCopy = slices.Clone(deps.NodeFragments)
 	}
 	rt := &meshRouter{
-		configPath:    strings.TrimSpace(deps.ConfigPath),
-		nodeFragments: fragCopy,
-		metrics:       deps.Metrics,
-		breakers:      deps.Breakers,
-		canaries:      deps.Canaries,
-		prefix:        prefixIdx,
-		transport:     tr,
-		httpClient:    &http.Client{Transport: tr, CheckRedirect: blockUpstreamRedirects},
-		clock:         clock,
-		randIntN:      randIntN,
-		envLookup:     envLookup,
-		admissionMu:   make(map[string]*sync.Mutex, len(initSnap.modelCandidates)),
+		configPath:         strings.TrimSpace(deps.ConfigPath),
+		nodeFragments:      fragCopy,
+		metrics:            deps.Metrics,
+		breakers:           deps.Breakers,
+		canaries:           deps.Canaries,
+		residency:          NewResidencyManager(cfg.Pools, clock),
+		onSliceSleepChange: deps.OnSliceSleepChange,
+		prefix:             prefixIdx,
+		transport:          tr,
+		httpClient:         &http.Client{Transport: tr, CheckRedirect: blockUpstreamRedirects},
+		clock:              clock,
+		randIntN:           randIntN,
+		envLookup:          envLookup,
+		admissionMu:        make(map[string]*sync.Mutex, len(initSnap.modelCandidates)),
 	}
 	for modelID := range initSnap.modelCandidates {
 		rt.admissionMu[modelID] = &sync.Mutex{}
 	}
 	rt.snap.Store(initSnap)
+
+	for _, sid := range rt.residency.SleepingSliceIDs() {
+		rt.notifySliceSleep(sid, true)
+	}
 
 	// TRAP-06 & TRAP-07: Wire O(1) generation invalidation on circuit breaker trip and canary rollback.
 	if rt.breakers != nil && rt.prefix != nil {
@@ -374,10 +390,27 @@ func (rt *meshRouter) Reload(newCfg *planner.MeshConfig) error {
 	if syncer, ok := rt.canaries.(canarySyncer); ok {
 		syncer.SyncConfig(newCfg.Canary)
 	}
+	if rt.residency != nil {
+		sleeping := rt.residency.SyncPools(newCfg.Pools)
+		for _, sid := range sleeping {
+			rt.notifySliceSleep(sid, true)
+		}
+	}
 
 	rt.snap.Store(newSnap)
 	rt.reloadCount.Add(1)
 	return nil
+}
+
+func (rt *meshRouter) notifySliceSleep(sliceID string, sleeping bool) {
+	if rt.breakers != nil {
+		rt.breakers.SetSliceSleeping(sliceID, sleeping)
+	}
+	if rt.onSliceSleepChange != nil {
+		rt.onSliceSleepChange(sliceID, sleeping)
+	} else if setter, ok := rt.metrics.(sliceSleepSetter); ok {
+		setter.SetSliceSleeping(sliceID, sleeping)
+	}
 }
 
 func (rt *meshRouter) buildDataMux() *http.ServeMux {
@@ -401,11 +434,15 @@ func (rt *meshRouter) modelHealthInfo(snap *routingSnapshot, modelID string) (he
 	if len(cands) == 0 {
 		return false, "unavailable"
 	}
-	if rt.breakers == nil {
-		return true, "available"
-	}
 	healthySlices := 0
 	for _, c := range cands {
+		if rt.residency != nil && !rt.residency.IsActive(c.Slice.SliceID) {
+			continue
+		}
+		if rt.breakers == nil {
+			healthySlices++
+			continue
+		}
 		st, ok := rt.breakers.Status(c.Slice.SliceID)
 		if !ok || st.State == breaker.StateClosed || st.State == breaker.StateHalfOpen {
 			healthySlices++
@@ -555,6 +592,17 @@ func (rt *meshRouter) operationalStateWithSnap(snap *routingSnapshot) Operationa
 	degraded := false
 
 	for _, sid := range snap.allSliceIDs {
+		if rt.residency != nil {
+			if rt.residency.IsSleeping(sid) {
+				// Planned warm/cold standby slices are intentionally parked and do not degrade the mesh.
+				continue
+			}
+			if !rt.residency.IsActive(sid) {
+				degraded = true
+				continue
+			}
+		}
+
 		if rt.breakers != nil {
 			if st, ok := rt.breakers.Status(sid); ok {
 				switch st.State {
@@ -669,6 +717,9 @@ func (rt *meshRouter) forwardTelemetryHealthToBreakers() {
 
 	all := rt.metrics.SnapshotAll()
 	for sid, mSnap := range all {
+		if rt.residency != nil && rt.residency.IsSleeping(sid) {
+			continue
+		}
 		adapter := curSnap.sliceAdapters[sid]
 		if adapter == "" || adapter == planner.AdapterPassiveOnly {
 			continue
@@ -686,6 +737,17 @@ func (rt *meshRouter) forwardTelemetryHealthToBreakers() {
 	}
 }
 
+func (rt *meshRouter) incPriorityShed429(lane planner.SLATier) {
+	switch lane {
+	case planner.SLARealtime:
+		rt.stats.shed429Realtime.Add(1)
+	case planner.SLABatch:
+		rt.stats.shed429Batch.Add(1)
+	default:
+		rt.stats.shed429Standard.Add(1)
+	}
+}
+
 func (rt *meshRouter) Stats() ProxyStats {
 	return ProxyStats{
 		TotalRequests:       rt.stats.totalRequests.Load(),
@@ -696,6 +758,12 @@ func (rt *meshRouter) Stats() ProxyStats {
 		Rejected503:         rt.stats.rejected503.Load(),
 		Rejected429:         rt.stats.rejected429.Load(),
 		Rejected413:         rt.stats.rejected413.Load(),
+		ModelFallbacks:      rt.stats.modelFallbacks.Load(),
+		PriorityShed429: map[string]int64{
+			string(planner.SLARealtime): rt.stats.shed429Realtime.Load(),
+			string(planner.SLAStandard): rt.stats.shed429Standard.Load(),
+			string(planner.SLABatch):    rt.stats.shed429Batch.Load(),
+		},
 	}
 }
 
@@ -749,13 +817,20 @@ func (rt *meshRouter) modelAdmissionMutex(logicalModelID string) *sync.Mutex {
 	return mu
 }
 
-func (snap *routingSnapshot) resolveWeights(logicalModelID, slaHeader string) planner.ScoreWeights {
+func (snap *routingSnapshot) resolveSLATier(logicalModelID, slaHeader string) planner.SLATier {
 	tier := normalizeSLATier(slaHeader)
 	if tier == "" {
 		if m, ok := snap.modelsByID[logicalModelID]; ok {
 			tier = m.DefaultSLATier
 		}
 	}
+	if tier == "" {
+		tier = planner.SLAStandard
+	}
+	return tier
+}
+
+func (snap *routingSnapshot) resolveWeightsForTier(tier planner.SLATier) planner.ScoreWeights {
 	if tier != "" && snap.cfg.Routing.SLATierWeightOverrides != nil {
 		if override, ok := snap.cfg.Routing.SLATierWeightOverrides[tier]; ok {
 			return override

@@ -101,6 +101,47 @@ const (
 	AdapterPassiveOnly TelemetryAdapter = "passive_only"
 )
 
+// ResidencyPolicy declares the planned GPU/host-RAM residency state for a slice.
+type ResidencyPolicy string
+
+const (
+	ResidencyActive        ResidencyPolicy = "active"
+	ResidencyWarmStandbyL1 ResidencyPolicy = "warm_standby_l1"
+	ResidencyColdStandbyL2 ResidencyPolicy = "cold_standby_l2"
+)
+
+// SleepBackend identifies the engine-native GPU memory sleep/offload backend.
+type SleepBackend string
+
+const (
+	SleepBackendVLLM   SleepBackend = "vllm_sleep"
+	SleepBackendSGLang SleepBackend = "sglang_memory_saver"
+	SleepBackendNone   SleepBackend = "none"
+)
+
+// SleepModeConfig configures bare-metal GPU sleep/wake controls for a slice.
+type SleepModeConfig struct {
+	Enabled      bool         `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Backend      SleepBackend `yaml:"backend,omitempty" json:"backend,omitempty"`
+	DefaultLevel int          `yaml:"default_level,omitempty" json:"default_level,omitempty"`
+	AdminKeyEnv  string       `yaml:"admin_key_env,omitempty" json:"admin_key_env,omitempty"`
+}
+
+// PriorityLaneBudget scales effective KV, queue, and prefill admission caps for an SLA tier.
+type PriorityLaneBudget struct {
+	KVCapRatio      float64 `yaml:"kv_cap_ratio,omitempty" json:"kv_cap_ratio,omitempty"`
+	QueueCapRatio   float64 `yaml:"queue_cap_ratio,omitempty" json:"queue_cap_ratio,omitempty"`
+	PrefillCapRatio float64 `yaml:"prefill_cap_ratio,omitempty" json:"prefill_cap_ratio,omitempty"`
+}
+
+// PriorityLanesConfig configures per-SLA priority lane QoS cap scaling (realtime > standard > batch).
+type PriorityLanesConfig struct {
+	Enabled  bool                `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Realtime *PriorityLaneBudget `yaml:"realtime,omitempty" json:"realtime,omitempty"`
+	Standard *PriorityLaneBudget `yaml:"standard,omitempty" json:"standard,omitempty"`
+	Batch    *PriorityLaneBudget `yaml:"batch,omitempty" json:"batch,omitempty"`
+}
+
 // CanaryMode controls traffic splitting and/or asynchronous shadow mirroring.
 type CanaryMode string
 
@@ -251,22 +292,24 @@ type CostBoundsConfig struct {
 
 // NormalizationConfig controls prefix chunking, queue scaling, KV soft/hard caps, and tie-breaking.
 type NormalizationConfig struct {
-	PrefixBlockBytes       int                  `yaml:"prefix_block_bytes" json:"prefix_block_bytes"`
-	PrefixMaxBlocks        int                  `yaml:"prefix_max_blocks" json:"prefix_max_blocks"`
-	PrefixMinBlocks        int                  `yaml:"prefix_min_blocks" json:"prefix_min_blocks"`
-	PrefixCacheCapacity    int                  `yaml:"prefix_cache_capacity" json:"prefix_cache_capacity"`
-	PrefixCacheTTLSec      int                  `yaml:"prefix_cache_ttl_sec" json:"prefix_cache_ttl_sec"`
-	MaxQueueRef            int                  `yaml:"max_queue_ref" json:"max_queue_ref"`
-	QueueSoftCap           int                  `yaml:"queue_soft_cap,omitempty" json:"queue_soft_cap,omitempty"`
-	QueueHardCap           int                  `yaml:"queue_hard_cap,omitempty" json:"queue_hard_cap,omitempty"`
-	LatencyRefTTFTMs       float64              `yaml:"latency_ref_ttft_ms,omitempty" json:"latency_ref_ttft_ms,omitempty"`
-	LatencyRefTBTMs        float64              `yaml:"latency_ref_tbt_ms,omitempty" json:"latency_ref_tbt_ms,omitempty"`
-	KVSoftCap              float64              `yaml:"kv_soft_cap" json:"kv_soft_cap"`
-	KVHardCap              float64              `yaml:"kv_hard_cap" json:"kv_hard_cap"`
-	FailFastOnAllSaturated bool                 `yaml:"fail_fast_on_all_saturated,omitempty" json:"fail_fast_on_all_saturated,omitempty"`
-	EpsilonTieBand         *float64             `yaml:"epsilon_tie_band,omitempty" json:"epsilon_tie_band,omitempty"`
-	CostTierScores         map[CostTier]float64 `yaml:"cost_tier_scores,omitempty" json:"cost_tier_scores,omitempty"`
-	CostUSDHrBounds        *CostBoundsConfig    `yaml:"cost_usd_hr_bounds,omitempty" json:"cost_usd_hr_bounds,omitempty"`
+	PrefixBlockBytes         int                  `yaml:"prefix_block_bytes" json:"prefix_block_bytes"`
+	PrefixMaxBlocks          int                  `yaml:"prefix_max_blocks" json:"prefix_max_blocks"`
+	PrefixMinBlocks          int                  `yaml:"prefix_min_blocks" json:"prefix_min_blocks"`
+	PrefixCacheCapacity      int                  `yaml:"prefix_cache_capacity" json:"prefix_cache_capacity"`
+	PrefixCacheTTLSec        int                  `yaml:"prefix_cache_ttl_sec" json:"prefix_cache_ttl_sec"`
+	MaxQueueRef              int                  `yaml:"max_queue_ref" json:"max_queue_ref"`
+	QueueSoftCap             int                  `yaml:"queue_soft_cap,omitempty" json:"queue_soft_cap,omitempty"`
+	QueueHardCap             int                  `yaml:"queue_hard_cap,omitempty" json:"queue_hard_cap,omitempty"`
+	PrefillTokensSoftCap     int                  `yaml:"prefill_tokens_soft_cap,omitempty" json:"prefill_tokens_soft_cap,omitempty"`
+	MaxPrefillTokensInFlight int                  `yaml:"max_prefill_tokens_in_flight,omitempty" json:"max_prefill_tokens_in_flight,omitempty"`
+	LatencyRefTTFTMs         float64              `yaml:"latency_ref_ttft_ms,omitempty" json:"latency_ref_ttft_ms,omitempty"`
+	LatencyRefTBTMs          float64              `yaml:"latency_ref_tbt_ms,omitempty" json:"latency_ref_tbt_ms,omitempty"`
+	KVSoftCap                float64              `yaml:"kv_soft_cap" json:"kv_soft_cap"`
+	KVHardCap                float64              `yaml:"kv_hard_cap" json:"kv_hard_cap"`
+	FailFastOnAllSaturated   bool                 `yaml:"fail_fast_on_all_saturated,omitempty" json:"fail_fast_on_all_saturated,omitempty"`
+	EpsilonTieBand           *float64             `yaml:"epsilon_tie_band,omitempty" json:"epsilon_tie_band,omitempty"`
+	CostTierScores           map[CostTier]float64 `yaml:"cost_tier_scores,omitempty" json:"cost_tier_scores,omitempty"`
+	CostUSDHrBounds          *CostBoundsConfig    `yaml:"cost_usd_hr_bounds,omitempty" json:"cost_usd_hr_bounds,omitempty"`
 }
 
 // RoutingConfig defines scoring algorithm, weights, normalization, headers, body limits, and timeouts.
@@ -280,6 +323,8 @@ type RoutingConfig struct {
 	VendorPinHeader                 string                   `yaml:"vendor_pin_header,omitempty" json:"vendor_pin_header,omitempty"`
 	TrustInternalRoutingHeaders     bool                     `yaml:"trust_internal_routing_headers,omitempty" json:"trust_internal_routing_headers,omitempty"`
 	AllowCrossVendorL7Fallback      *bool                    `yaml:"allow_cross_vendor_l7_fallback,omitempty" json:"allow_cross_vendor_l7_fallback,omitempty"`
+	AllowModelFallback              bool                     `yaml:"allow_model_fallback,omitempty" json:"allow_model_fallback,omitempty"`
+	PriorityLanes                   *PriorityLanesConfig     `yaml:"priority_lanes,omitempty" json:"priority_lanes,omitempty"`
 	MaxRequestBodyBytes             int64                    `yaml:"max_request_body_bytes,omitempty" json:"max_request_body_bytes,omitempty"`
 	MaxPreFirstByteRetries          *int                     `yaml:"max_pre_first_byte_retries,omitempty" json:"max_pre_first_byte_retries,omitempty"`
 	UpstreamConnectTimeoutMs        int                      `yaml:"upstream_connect_timeout_ms" json:"upstream_connect_timeout_ms"`
@@ -406,20 +451,22 @@ type NodeCostConfig struct {
 
 // NodeConfig describes a physical bare-metal accelerator host.
 type NodeConfig struct {
-	NodeID          string           `yaml:"node_id" json:"node_id"`
-	DisplayName     string           `yaml:"display_name" json:"display_name"`
-	Provider        string           `yaml:"provider" json:"provider"`
-	Region          string           `yaml:"region" json:"region"`
-	Vendor          Vendor           `yaml:"vendor" json:"vendor"`
-	SKU             string           `yaml:"sku" json:"sku"`
-	Arch            string           `yaml:"arch" json:"arch"`
-	DeviceCount     int              `yaml:"device_count" json:"device_count"`
-	HBMGiBPerDevice float64          `yaml:"hbm_gib_per_device" json:"hbm_gib_per_device"`
-	FabricDomainID  string           `yaml:"fabric_domain_id" json:"fabric_domain_id"`
-	TailscaleIP     string           `yaml:"tailscale_ip,omitempty" json:"tailscale_ip,omitempty"`
-	SSHHost         string           `yaml:"ssh_host,omitempty" json:"ssh_host,omitempty"`
-	Hypervisor      HypervisorConfig `yaml:"hypervisor" json:"hypervisor"`
-	Cost            NodeCostConfig   `yaml:"cost" json:"cost"`
+	NodeID            string           `yaml:"node_id" json:"node_id"`
+	DisplayName       string           `yaml:"display_name" json:"display_name"`
+	Provider          string           `yaml:"provider" json:"provider"`
+	Region            string           `yaml:"region" json:"region"`
+	Vendor            Vendor           `yaml:"vendor" json:"vendor"`
+	SKU               string           `yaml:"sku" json:"sku"`
+	Arch              string           `yaml:"arch" json:"arch"`
+	DeviceCount       int              `yaml:"device_count" json:"device_count"`
+	HBMGiBPerDevice   float64          `yaml:"hbm_gib_per_device" json:"hbm_gib_per_device"`
+	HostRAMGiB        float64          `yaml:"host_ram_gib,omitempty" json:"host_ram_gib,omitempty"`
+	HostRAMReserveGiB float64          `yaml:"host_ram_reserve_gib,omitempty" json:"host_ram_reserve_gib,omitempty"`
+	FabricDomainID    string           `yaml:"fabric_domain_id" json:"fabric_domain_id"`
+	TailscaleIP       string           `yaml:"tailscale_ip,omitempty" json:"tailscale_ip,omitempty"`
+	SSHHost           string           `yaml:"ssh_host,omitempty" json:"ssh_host,omitempty"`
+	Hypervisor        HypervisorConfig `yaml:"hypervisor" json:"hypervisor"`
+	Cost              NodeCostConfig   `yaml:"cost" json:"cost"`
 }
 
 // ParallelismConfig declares intra-slice TP/PP/EP/DP dimensions.
@@ -452,27 +499,32 @@ type HardwareSliceConfig struct {
 
 // SliceConfig describes one addressable HTTP inference endpoint backed by a hardware slice.
 type SliceConfig struct {
-	SliceID          string              `yaml:"slice_id" json:"slice_id"`
-	NodeID           string              `yaml:"node_id" json:"node_id"`
-	HypervisorRefID  string              `yaml:"hypervisor_ref_id,omitempty" json:"hypervisor_ref_id,omitempty"`
-	Endpoint         string              `yaml:"endpoint" json:"endpoint"`
-	HealthPath       string              `yaml:"health_path,omitempty" json:"health_path,omitempty"`
-	MetricsPath      string              `yaml:"metrics_path,omitempty" json:"metrics_path,omitempty"`
-	TelemetryAdapter TelemetryAdapter    `yaml:"telemetry_adapter" json:"telemetry_adapter"`
-	APIKeyEnv        string              `yaml:"api_key_env,omitempty" json:"api_key_env,omitempty"`
-	ServingRole      string              `yaml:"serving_role,omitempty" json:"serving_role,omitempty"`
-	KVTransferDomain string              `yaml:"kv_transfer_domain,omitempty" json:"kv_transfer_domain,omitempty"`
-	HBMBudgetGiB     float64             `yaml:"hbm_budget_gib" json:"hbm_budget_gib"`
-	MaxContextTokens int                 `yaml:"max_context_tokens" json:"max_context_tokens"`
-	MaxQueueRef      int                 `yaml:"max_queue_ref,omitempty" json:"max_queue_ref,omitempty"`
-	QueueSoftCap     int                 `yaml:"queue_soft_cap,omitempty" json:"queue_soft_cap,omitempty"`
-	QueueHardCap     int                 `yaml:"queue_hard_cap,omitempty" json:"queue_hard_cap,omitempty"`
-	TTFTTimeoutMs    int                 `yaml:"ttft_timeout_ms,omitempty" json:"ttft_timeout_ms,omitempty"`
-	MaxTBTStallMs    int                 `yaml:"max_tbt_stall_ms,omitempty" json:"max_tbt_stall_ms,omitempty"`
-	Weight           int                 `yaml:"weight,omitempty" json:"weight,omitempty"`
-	UsePatch         bool                `yaml:"use_patch" json:"use_patch"`
-	Parallelism      ParallelismConfig   `yaml:"parallelism" json:"parallelism"`
-	HardwareSlice    HardwareSliceConfig `yaml:"hardware_slice" json:"hardware_slice"`
+	SliceID                  string              `yaml:"slice_id" json:"slice_id"`
+	NodeID                   string              `yaml:"node_id" json:"node_id"`
+	HypervisorRefID          string              `yaml:"hypervisor_ref_id,omitempty" json:"hypervisor_ref_id,omitempty"`
+	Endpoint                 string              `yaml:"endpoint" json:"endpoint"`
+	HealthPath               string              `yaml:"health_path,omitempty" json:"health_path,omitempty"`
+	MetricsPath              string              `yaml:"metrics_path,omitempty" json:"metrics_path,omitempty"`
+	TelemetryAdapter         TelemetryAdapter    `yaml:"telemetry_adapter" json:"telemetry_adapter"`
+	APIKeyEnv                string              `yaml:"api_key_env,omitempty" json:"api_key_env,omitempty"`
+	ServingRole              string              `yaml:"serving_role,omitempty" json:"serving_role,omitempty"`
+	KVTransferDomain         string              `yaml:"kv_transfer_domain,omitempty" json:"kv_transfer_domain,omitempty"`
+	HBMBudgetGiB             float64             `yaml:"hbm_budget_gib" json:"hbm_budget_gib"`
+	MaxContextTokens         int                 `yaml:"max_context_tokens" json:"max_context_tokens"`
+	MaxQueueRef              int                 `yaml:"max_queue_ref,omitempty" json:"max_queue_ref,omitempty"`
+	QueueSoftCap             int                 `yaml:"queue_soft_cap,omitempty" json:"queue_soft_cap,omitempty"`
+	QueueHardCap             int                 `yaml:"queue_hard_cap,omitempty" json:"queue_hard_cap,omitempty"`
+	PrefillTokensSoftCap     int                 `yaml:"prefill_tokens_soft_cap,omitempty" json:"prefill_tokens_soft_cap,omitempty"`
+	MaxPrefillTokensInFlight int                 `yaml:"max_prefill_tokens_in_flight,omitempty" json:"max_prefill_tokens_in_flight,omitempty"`
+	ResidencyPolicy          ResidencyPolicy     `yaml:"residency_policy,omitempty" json:"residency_policy,omitempty"`
+	HostRAMOffloadGiB        float64             `yaml:"host_ram_offload_gib,omitempty" json:"host_ram_offload_gib,omitempty"`
+	SleepMode                *SleepModeConfig    `yaml:"sleep_mode,omitempty" json:"sleep_mode,omitempty"`
+	TTFTTimeoutMs            int                 `yaml:"ttft_timeout_ms,omitempty" json:"ttft_timeout_ms,omitempty"`
+	MaxTBTStallMs            int                 `yaml:"max_tbt_stall_ms,omitempty" json:"max_tbt_stall_ms,omitempty"`
+	Weight                   int                 `yaml:"weight,omitempty" json:"weight,omitempty"`
+	UsePatch                 bool                `yaml:"use_patch" json:"use_patch"`
+	Parallelism              ParallelismConfig   `yaml:"parallelism" json:"parallelism"`
+	HardwareSlice            HardwareSliceConfig `yaml:"hardware_slice" json:"hardware_slice"`
 }
 
 // PoolConfig groups slices of a single vendor/fabric/dtype serving one logical model.
@@ -506,6 +558,7 @@ type ModelConfig struct {
 	Capabilities   []string `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
 	DefaultSLATier SLATier  `yaml:"default_sla_tier" json:"default_sla_tier"`
 	PoolIDs        []string `yaml:"pool_ids" json:"pool_ids"`
+	FallbackModels []string `yaml:"fallback_models,omitempty" json:"fallback_models,omitempty"`
 	APIProtocols   []string `yaml:"api_protocols,omitempty" json:"api_protocols,omitempty"`
 }
 

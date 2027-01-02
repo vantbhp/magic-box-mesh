@@ -31,7 +31,7 @@ import (
 const (
 	serveReadHeaderTimeout    = 10 * time.Second
 	serveAdminReadTimeout     = 10 * time.Second
-	serveAdminWriteTimeout    = 30 * time.Second
+	serveAdminWriteTimeout    = 60 * time.Second
 	serveAdminMaxHeaderBytes  = 1 << 20
 	serveDataIdleTimeout      = 120 * time.Second
 	serveAdminIdleTimeout     = 60 * time.Second
@@ -238,12 +238,13 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 	canaries := canary.NewController(cfg.Canary)
 
 	rtr, rtrErr := router.NewRouter(router.Dependencies{
-		Config:        cfg,
-		ConfigPath:    meshPath,
-		NodeFragments: opts.nodeFragments,
-		Metrics:       scraper,
-		Breakers:      breakers,
-		Canaries:      canaries,
+		Config:             cfg,
+		ConfigPath:         meshPath,
+		NodeFragments:      opts.nodeFragments,
+		Metrics:            scraper,
+		Breakers:           breakers,
+		Canaries:           canaries,
+		OnSliceSleepChange: scraper.SetSliceSleeping,
 	})
 	if rtrErr != nil {
 		_ = canaries.Close()
@@ -462,6 +463,9 @@ func countActiveScrapeSlices(pools []planner.PoolConfig) int {
 	n := 0
 	for _, p := range pools {
 		for _, sl := range p.Slices {
+			if sl.ResidencyPolicy == planner.ResidencyWarmStandbyL1 || sl.ResidencyPolicy == planner.ResidencyColdStandbyL2 {
+				continue
+			}
 			if sl.TelemetryAdapter != "" && sl.TelemetryAdapter != planner.AdapterPassiveOnly {
 				n++
 			}

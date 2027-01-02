@@ -73,6 +73,8 @@ var strippedClientAuthHeaders = map[string]bool{
 	"Content-Length":  true,
 }
 
+const maxModelFallbackDepth = 3
+
 var terminalStreamAbortEvent = []byte(
 	"event: error\ndata: {\"error\":{\"type\":\"upstream_stream_interrupted\",\"code\":\"stream_aborted\"}}\n\n",
 )
@@ -186,7 +188,8 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 		}
 
 		// Enforce ModelConfig.APIProtocols when explicitly configured.
-		if reqProto := endpointKindToProtocol(endpointKind); reqProto != "" {
+		reqProto := endpointKindToProtocol(endpointKind)
+		if reqProto != "" {
 			if modCfg, hasModel := snap.modelsByID[logicalModelID]; hasModel && len(modCfg.APIProtocols) > 0 {
 				if !slices.Contains(modCfg.APIProtocols, reqProto) {
 					writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
@@ -199,222 +202,341 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 
 		trustHeaders := snap.trustInternalRoutingHeaders()
 
-		// Enforce optional fail-closed vendor pinning header only when internal routing headers are trusted.
-		candidates := allCands
+		var (
+			pinnedVendor   planner.Vendor
+			hasVendorPin   bool
+			servingRoleHdr string
+			sessionKey     string
+			canaryOverride string
+			isShadowLoop   bool
+			slaHeader      string
+			tenantNS       string
+			strictModel    bool
+		)
 		if trustHeaders {
-			if pinnedVendor, pinned := snap.requestedVendorPin(r); pinned {
-				filtered := make([]Candidate, 0, len(allCands))
-				for _, c := range allCands {
-					if c.Pool.Vendor == pinnedVendor {
-						filtered = append(filtered, c)
-					}
-				}
-				if len(filtered) == 0 {
-					rt.stats.rejected503.Add(1)
-					w.Header().Set("Retry-After", "2")
-					if snap.exposeDebugHeaders() {
-						w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
-					}
-					writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
-						"no_candidates_for_pinned_vendor",
-						fmt.Sprintf("no slices available for model %q on pinned vendor %q", logicalModelID, pinnedVendor))
-					return
-				}
-				candidates = filtered
-			}
-		}
-
-		// Apply ServingRole and MaxContextTokens candidate preference filters cleanly.
-		servingRoleHdr := ""
-		if trustHeaders {
+			pinnedVendor, hasVendorPin = snap.requestedVendorPin(r)
 			servingRoleHdr = r.Header.Get(HeaderServingRole)
-		}
-		candidates = filterCandidatesByServingRole(candidates, endpointKind, servingRoleHdr)
-		candidates = filterCandidatesByMaxContext(candidates, estimateRequestTokens(meta))
-
-		// Evaluate canary routing and asynchronous shadow mirroring decision.
-		sessionKey := ""
-		canaryOverride := ""
-		if trustHeaders {
 			sessionKey = strings.TrimSpace(r.Header.Get(snap.stickySessionHeader()))
 			canaryOverride = strings.TrimSpace(r.Header.Get(snap.canaryOverrideHeader()))
-		}
-		var canaryDec canary.Decision
-		if rt.canaries != nil {
-			canaryDec = rt.canaries.Decide(logicalModelID, sessionKey, canaryOverride)
-		}
-
-		primaryCandidates := candidates
-		var baselineFallback []Candidate
-		if canaryDec.TargetPoolID != "" {
-			poolFiltered := filterCandidatesByPool(candidates, canaryDec.TargetPoolID)
-			if len(poolFiltered) > 0 {
-				primaryCandidates = poolFiltered
-			} else if canaryDec.RolledBack {
-				// Rolled back experiment with pinned vendor excluding baseline pool -> fail closed.
-				rt.stats.rejected503.Add(1)
-				w.Header().Set("Retry-After", "2")
-				writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
-					"no_healthy_backends", "no baseline slices match routing constraints")
-				return
-			} else {
-				// Client pinned vendor outside canaryDec.TargetPoolID: clear canary attribution
-				// so unrelated vendor outcomes never pollute canary rollback statistics.
-				canaryDec.Role = canary.RoleNone
-				canaryDec.ExperimentID = ""
-				canaryDec.ShouldShadow = false
-				canaryDec.ShadowPoolID = ""
-			}
-
-			// Allow baseline fallback when canary pool has zero healthy slices, unless explicitly forced.
-			overrideLower := strings.ToLower(canaryOverride)
-			isForcedCanary := overrideLower == "force" || overrideLower == "canary"
-			if canaryDec.Role == canary.RoleCanary && !canaryDec.RolledBack && !isForcedCanary {
-				if expStatus, hasExp := rt.canaries.Status(canaryDec.ExperimentID); hasExp && expStatus.BaselinePoolID != "" {
-					baselineFallback = filterCandidatesByPool(candidates, expStatus.BaselinePoolID)
-				}
-			}
-		}
-
-		// TRAP-06: Skip shadow dispatch whenever a trusted internal request carries X-MagicBox-Shadow.
-		isShadowLoop := trustHeaders && strings.TrimSpace(r.Header.Get(HeaderShadow)) != ""
-		if canaryDec.ShouldShadow && canaryDec.ShadowPoolID != "" && rt.canaries != nil && !isShadowLoop {
-			rt.maybeDispatchShadow(snap, r, reqBody, canaryDec)
-		}
-
-		// Extract prefix keys and look up warm affinity ONCE outside the admission lock.
-		slaHeader := ""
-		if trustHeaders {
+			isShadowLoop = strings.TrimSpace(r.Header.Get(HeaderShadow)) != ""
 			slaHeader = strings.TrimSpace(r.Header.Get(HeaderSLATier))
 			if slaHeader == "" {
 				slaHeader = strings.TrimSpace(r.Header.Get(HeaderSLATierAlias))
 			}
+			tenantNS = strings.TrimSpace(r.Header.Get(HeaderTenantNamespace))
+			strictModel = parseBoolHeader(r.Header.Get(HeaderStrictModel))
 		}
-		weights := snap.resolveWeights(logicalModelID, slaHeader)
-		var prefixKeys []BlockHash
-		var prefixScores map[string]float64
-		if rt.prefix != nil {
-			prefixKeys = rt.prefix.ExtractKeys(endpointKind, logicalModelID, reqBody)
-			candSliceIDs := make([]string, 0, len(candidates))
-			for _, c := range candidates {
-				candSliceIDs = append(candSliceIDs, c.Slice.SliceID)
+
+		estTokens := estimateRequestTokens(meta)
+		estPrefillToks := int64(estTokens)
+		allowFallback := snap.cfg.Routing.AllowModelFallback && !strictModel
+
+		type modelHop struct {
+			modelID string
+			depth   int
+		}
+		queue := []modelHop{{modelID: logicalModelID, depth: 0}}
+		visitedModels := map[string]bool{logicalModelID: true}
+
+		var (
+			lastErr             *preCommitError
+			sawAllSaturated     bool
+			lastEffectiveLane   = snap.resolveSLATier(logicalModelID, slaHeader)
+			primaryVendorPinned bool
+		)
+
+		enqueueFallbacks := func(curModelID string, curDepth int) {
+			if !allowFallback || curDepth >= maxModelFallbackDepth {
+				return
 			}
-			prefixScores = rt.prefix.Lookup(prefixKeys, candSliceIDs)
+			modCfg, hasMod := snap.modelsByID[curModelID]
+			if !hasMod {
+				return
+			}
+			for _, rawFB := range modCfg.FallbackModels {
+				fbID := strings.TrimSpace(rawFB)
+				if fbID == "" {
+					continue
+				}
+				if canonical, exists := snap.aliasToModel[fbID]; exists {
+					fbID = canonical
+				}
+				if visitedModels[fbID] {
+					continue
+				}
+				if len(snap.modelCandidates[fbID]) == 0 {
+					continue
+				}
+				visitedModels[fbID] = true
+				queue = append(queue, modelHop{modelID: fbID, depth: curDepth + 1})
+			}
 		}
 
-		// Phase 1: Pre-Commit loop (STRUCTURAL BARRIER: w is NEVER passed to attemptPreCommit).
-		maxAttempts := 1 + snap.maxPreFirstByteRetries()
-		tried := make(map[string]bool, maxAttempts)
-		activePool := primaryCandidates
-		activeCanaryRole := canaryDec.Role
-		switchedToBaseline := false
-		allowCrossVendor := snap.allowCrossVendorL7Fallback()
-		var lockedPrimaryVendor planner.Vendor
+		for qIdx := 0; qIdx < len(queue); qIdx++ {
+			hop := queue[qIdx]
+			curModelID := hop.modelID
+			isFallback := curModelID != logicalModelID
 
-		var lastErr *preCommitError
-		sawAllSaturated := false
-
-		for attempt := 0; attempt < maxAttempts; attempt++ {
 			if r.Context().Err() != nil {
 				rt.stats.clientCancellations.Add(1)
 				return
 			}
 
-			poolForAttempt := activePool
-			if !allowCrossVendor && lockedPrimaryVendor != "" {
-				poolForAttempt = filterCandidatesByVendor(poolForAttempt, lockedPrimaryVendor)
+			curAllCands := snap.modelCandidates[curModelID]
+			if len(curAllCands) == 0 {
+				enqueueFallbacks(curModelID, hop.depth)
+				continue
 			}
 
-			chosen, releaseAttempt, acqOutcome := rt.selectAndAcquire(
-				snap,
-				logicalModelID,
-				poolForAttempt,
-				prefixScores,
-				weights,
-				tried,
-			)
-			if acqOutcome == acquireAllSaturated {
-				sawAllSaturated = true
-			}
-			if acqOutcome != acquireOK && !switchedToBaseline && len(baselineFallback) > 0 {
-				fbPool := baselineFallback
-				if !allowCrossVendor && lockedPrimaryVendor != "" {
-					fbPool = filterCandidatesByVendor(fbPool, lockedPrimaryVendor)
-				}
-				if len(fbPool) > 0 {
-					switchedToBaseline = true
-					activePool = fbPool
-					activeCanaryRole = canary.RoleBaseline
-					chosen, releaseAttempt, acqOutcome = rt.selectAndAcquire(
-						snap,
-						logicalModelID,
-						activePool,
-						prefixScores,
-						weights,
-						tried,
-					)
-					if acqOutcome == acquireAllSaturated {
-						sawAllSaturated = true
+			// Fallback targets must also support the requested API protocol.
+			if isFallback && reqProto != "" {
+				if modCfg, hasModel := snap.modelsByID[curModelID]; hasModel && len(modCfg.APIProtocols) > 0 {
+					if !slices.Contains(modCfg.APIProtocols, reqProto) {
+						enqueueFallbacks(curModelID, hop.depth)
+						continue
 					}
 				}
 			}
-			if acqOutcome != acquireOK {
+
+			candidates := curAllCands
+			if hasVendorPin {
+				filtered := make([]Candidate, 0, len(curAllCands))
+				for _, c := range curAllCands {
+					if c.Pool.Vendor == pinnedVendor {
+						filtered = append(filtered, c)
+					}
+				}
+				if len(filtered) == 0 {
+					if !isFallback {
+						primaryVendorPinned = true
+					}
+					if !allowFallback {
+						break
+					}
+					enqueueFallbacks(curModelID, hop.depth)
+					continue
+				}
+				candidates = filtered
+			}
+
+			// Apply ServingRole and MaxContextTokens candidate preference filters cleanly.
+			candidates = filterCandidatesByServingRole(candidates, endpointKind, servingRoleHdr)
+			candidates = filterCandidatesByMaxContext(candidates, estTokens)
+
+			// Evaluate canary routing and asynchronous shadow mirroring decision.
+			var canaryDec canary.Decision
+			if rt.canaries != nil {
+				canaryDec = rt.canaries.Decide(curModelID, sessionKey, canaryOverride)
+			}
+
+			primaryCandidates := candidates
+			var baselineFallback []Candidate
+			if canaryDec.TargetPoolID != "" {
+				poolFiltered := filterCandidatesByPool(candidates, canaryDec.TargetPoolID)
+				if len(poolFiltered) > 0 {
+					primaryCandidates = poolFiltered
+				} else if canaryDec.RolledBack {
+					if !allowFallback {
+						rt.stats.rejected503.Add(1)
+						w.Header().Set("Retry-After", "2")
+						writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+							"no_healthy_backends", "no baseline slices match routing constraints")
+						return
+					}
+					enqueueFallbacks(curModelID, hop.depth)
+					continue
+				} else {
+					// Client pinned vendor outside canaryDec.TargetPoolID: clear canary attribution
+					// so unrelated vendor outcomes never pollute canary rollback statistics.
+					canaryDec.Role = canary.RoleNone
+					canaryDec.ExperimentID = ""
+					canaryDec.ShouldShadow = false
+					canaryDec.ShadowPoolID = ""
+				}
+
+				// Allow baseline fallback when canary pool has zero healthy slices, unless explicitly forced.
+				overrideLower := strings.ToLower(canaryOverride)
+				isForcedCanary := overrideLower == "force" || overrideLower == "canary"
+				if canaryDec.Role == canary.RoleCanary && !canaryDec.RolledBack && !isForcedCanary {
+					if expStatus, hasExp := rt.canaries.Status(canaryDec.ExperimentID); hasExp && expStatus.BaselinePoolID != "" {
+						baselineFallback = filterCandidatesByPool(candidates, expStatus.BaselinePoolID)
+					}
+				}
+			}
+
+			// TRAP-06: Skip shadow dispatch whenever a trusted internal request carries X-MagicBox-Shadow.
+			if canaryDec.ShouldShadow && canaryDec.ShadowPoolID != "" && rt.canaries != nil && !isShadowLoop {
+				rt.maybeDispatchShadow(snap, r, reqBody, canaryDec)
+			}
+
+			// Extract tenant-namespaced prefix keys and look up warm affinity ONCE outside the admission lock.
+			effectiveLane := snap.resolveSLATier(curModelID, slaHeader)
+			lastEffectiveLane = effectiveLane
+			weights := snap.resolveWeightsForTier(effectiveLane)
+			laneRatios := resolvePriorityLaneRatios(snap.cfg.Routing.PriorityLanes, effectiveLane)
+
+			var prefixKeys []BlockHash
+			var prefixScores map[string]float64
+			if rt.prefix != nil {
+				prefixKeys = rt.prefix.ExtractKeysWithNamespace(tenantNS, endpointKind, curModelID, reqBody)
+				candSliceIDs := make([]string, 0, len(candidates))
+				for _, c := range candidates {
+					candSliceIDs = append(candSliceIDs, c.Slice.SliceID)
+				}
+				prefixScores = rt.prefix.Lookup(prefixKeys, candSliceIDs)
+			}
+
+			// Phase 1: Pre-Commit loop (STRUCTURAL BARRIER: w is NEVER passed to attemptPreCommit).
+			maxAttempts := 1 + snap.maxPreFirstByteRetries()
+			tried := make(map[string]bool, maxAttempts)
+			activePool := primaryCandidates
+			activeCanaryRole := canaryDec.Role
+			switchedToBaseline := false
+			allowCrossVendor := snap.allowCrossVendorL7Fallback()
+			var lockedPrimaryVendor planner.Vendor
+
+			modelSawSaturated := false
+			var modelLastErr *preCommitError
+
+			for attempt := 0; attempt < maxAttempts; attempt++ {
+				if r.Context().Err() != nil {
+					rt.stats.clientCancellations.Add(1)
+					return
+				}
+
+				poolForAttempt := activePool
+				if !allowCrossVendor && lockedPrimaryVendor != "" {
+					poolForAttempt = filterCandidatesByVendor(poolForAttempt, lockedPrimaryVendor)
+				}
+
+				chosen, releaseAttempt, releasePrefill, acqOutcome := rt.selectAndAcquire(
+					snap,
+					curModelID,
+					poolForAttempt,
+					prefixScores,
+					weights,
+					tried,
+					estPrefillToks,
+					laneRatios,
+				)
+				if acqOutcome == acquireAllSaturated {
+					modelSawSaturated = true
+				}
+				if acqOutcome != acquireOK && !switchedToBaseline && len(baselineFallback) > 0 {
+					fbPool := baselineFallback
+					if !allowCrossVendor && lockedPrimaryVendor != "" {
+						fbPool = filterCandidatesByVendor(fbPool, lockedPrimaryVendor)
+					}
+					if len(fbPool) > 0 {
+						switchedToBaseline = true
+						activePool = fbPool
+						activeCanaryRole = canary.RoleBaseline
+						chosen, releaseAttempt, releasePrefill, acqOutcome = rt.selectAndAcquire(
+							snap,
+							curModelID,
+							activePool,
+							prefixScores,
+							weights,
+							tried,
+							estPrefillToks,
+							laneRatios,
+						)
+						if acqOutcome == acquireAllSaturated {
+							modelSawSaturated = true
+						}
+					}
+				}
+				if acqOutcome != acquireOK {
+					break
+				}
+				if lockedPrimaryVendor == "" {
+					lockedPrimaryVendor = chosen.Candidate.Pool.Vendor
+				}
+
+				if attempt > 0 {
+					rt.stats.preFirstByteRetries.Add(1)
+				}
+
+				res, attemptErr := rt.attemptPreCommit(snap, r, chosen.Candidate, reqBody, reqModel, meta.Stream)
+				if attemptErr == nil {
+					// Phase 2: Commit Barrier: hand off to commitAndStream with NO retry loop or candidates.
+					fallbackHeaderVal := ""
+					if isFallback {
+						rt.stats.modelFallbacks.Add(1)
+						fallbackHeaderVal = curModelID
+					}
+					effectiveDec := canaryDec
+					effectiveDec.Role = activeCanaryRole
+					rt.commitAndStream(snap, w, r, res, chosen.Candidate, effectiveDec, prefixKeys, releaseAttempt, releasePrefill, fallbackHeaderVal)
+					return
+				}
+
+				// Pre-commit attempt failed: release admission slot + prefill tokens and record fault immediately.
+				releaseAttempt()
+				modelLastErr = attemptErr
+				lastErr = attemptErr
+
+				if attemptErr.clientCanceled || r.Context().Err() != nil {
+					rt.stats.clientCancellations.Add(1)
+					rt.recordOutcome(chosen.Candidate.Slice.SliceID, canaryDec.ExperimentID, activeCanaryRole,
+						breaker.RequestOutcome{
+							Kind:       breaker.OutcomeClientCanceled,
+							ObservedAt: rt.clock(),
+						}, 0, 0)
+					return
+				}
+
+				if attemptErr.outcome != "" {
+					rt.recordOutcome(chosen.Candidate.Slice.SliceID, canaryDec.ExperimentID, activeCanaryRole,
+						breaker.RequestOutcome{
+							Kind:       attemptErr.outcome,
+							StatusCode: attemptErr.statusCode,
+							ObservedAt: rt.clock(),
+						}, 0, 0)
+				}
+
+				if !attemptErr.retryable {
+					break
+				}
+			}
+
+			if modelLastErr == nil && modelSawSaturated {
+				sawAllSaturated = true
+				// Saturation (429) on live healthy slices must shed cleanly, not silently mask into fallback_models.
 				break
 			}
-			if lockedPrimaryVendor == "" {
-				lockedPrimaryVendor = chosen.Candidate.Pool.Vendor
-			}
-
-			if attempt > 0 {
-				rt.stats.preFirstByteRetries.Add(1)
-			}
-
-			res, attemptErr := rt.attemptPreCommit(snap, r, chosen.Candidate, reqBody, reqModel, meta.Stream)
-			if attemptErr == nil {
-				// Phase 2: Commit Barrier: hand off to commitAndStream with NO retry loop or candidates.
-				effectiveDec := canaryDec
-				effectiveDec.Role = activeCanaryRole
-				rt.commitAndStream(snap, w, r, res, chosen.Candidate, effectiveDec, prefixKeys, releaseAttempt)
-				return
-			}
-
-			// Pre-commit attempt failed: release admission slot and record fault immediately.
-			releaseAttempt()
-			lastErr = attemptErr
-
-			if attemptErr.clientCanceled || r.Context().Err() != nil {
-				rt.stats.clientCancellations.Add(1)
-				rt.recordOutcome(chosen.Candidate.Slice.SliceID, canaryDec.ExperimentID, activeCanaryRole,
-					breaker.RequestOutcome{
-						Kind:       breaker.OutcomeClientCanceled,
-						ObservedAt: rt.clock(),
-					}, 0, 0)
-				return
-			}
-
-			if attemptErr.outcome != "" {
-				rt.recordOutcome(chosen.Candidate.Slice.SliceID, canaryDec.ExperimentID, activeCanaryRole,
-					breaker.RequestOutcome{
-						Kind:       attemptErr.outcome,
-						StatusCode: attemptErr.statusCode,
-						ObservedAt: rt.clock(),
-					}, 0, 0)
-			}
-
-			if !attemptErr.retryable {
+			if modelLastErr != nil && (!modelLastErr.retryable ||
+				(modelLastErr.statusCode >= http.StatusBadRequest && modelLastErr.statusCode < http.StatusInternalServerError)) {
+				// Never trigger model fallback on non-retryable errors or upstream 4xx responses.
 				break
 			}
+
+			enqueueFallbacks(curModelID, hop.depth)
+		}
+
+		// Preserve explicit pinned-vendor 503 error code when primary vendor pin matched zero slices.
+		if primaryVendorPinned && !sawAllSaturated && lastErr == nil {
+			rt.stats.rejected503.Add(1)
+			w.Header().Set("Retry-After", "2")
+			if snap.exposeDebugHeaders() {
+				w.Header().Set(HeaderMeshState, strings.ToLower(string(opState)))
+			}
+			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+				"no_candidates_for_pinned_vendor",
+				fmt.Sprintf("no slices available for model %q on pinned vendor %q", logicalModelID, pinnedVendor))
+			return
 		}
 
 		// Distinguish all live slices hard-capped (HTTP 429) from breaker OPEN / no healthy backends (HTTP 503).
 		if lastErr == nil && sawAllSaturated {
 			rt.stats.rejected429.Add(1)
+			rt.incPriorityShed429(lastEffectiveLane)
 			w.Header().Set("Retry-After", "1")
 			if snap.exposeDebugHeaders() {
 				w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
 			}
 			writeJSONError(w, http.StatusTooManyRequests, "rate_limit_error", "slice_overloaded",
-				"all eligible upstream slices are saturated at KV or queue hard cap")
+				"all eligible upstream slices are saturated at KV, queue, or prefill token hard cap")
 			return
 		}
 
@@ -440,8 +562,9 @@ const (
 	acquireOK
 )
 
-// selectAndAcquire atomically runs ScoreCandidates -> epsilon-tie P2C -> breaker.Allow -> IncInFlight
-// inside a sub-microsecond per-model mutex that is NEVER held across network I/O (TRAP-04).
+// selectAndAcquire atomically runs ScoreCandidates -> epsilon-tie P2C -> breaker.Allow ->
+// prefill token reservation -> IncInFlight inside a sub-microsecond per-model mutex that is
+// NEVER held across network I/O (TRAP-04).
 func (rt *meshRouter) selectAndAcquire(
 	snap *routingSnapshot,
 	logicalModelID string,
@@ -449,7 +572,9 @@ func (rt *meshRouter) selectAndAcquire(
 	prefixScores map[string]float64,
 	weights planner.ScoreWeights,
 	tried map[string]bool,
-) (ScoredCandidate, func(), acquireOutcome) {
+	estPrefillToks int64,
+	laneRatios effectiveLaneRatios,
+) (ScoredCandidate, func(), func(), acquireOutcome) {
 	mu := rt.modelAdmissionMutex(logicalModelID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -461,18 +586,24 @@ func (rt *meshRouter) selectAndAcquire(
 		}
 	}
 	if len(remaining) == 0 {
-		return ScoredCandidate{}, nil, acquireNoHealthy
+		return ScoredCandidate{}, nil, nil, acquireNoHealthy
 	}
 
 	now := rt.clock()
 	norm := snap.cfg.Routing.Normalization
-	eval := scoreCandidatesDetailed(remaining, prefixScores, rt.metrics, rt.breakers, weights, norm, now)
+	eval := scoreCandidatesWithOptions(remaining, prefixScores, rt.metrics, weights, norm, now, scoreOptions{
+		breakers:       rt.breakers,
+		residency:      rt.residency,
+		estPrefillToks: estPrefillToks,
+		laneRatios:     laneRatios,
+	})
 	algorithm := snap.cfg.Routing.Algorithm
 	eps := snap.epsilonTieBand()
+	sawPrefillHardCap := false
 
-	tryList := func(list []ScoredCandidate) (ScoredCandidate, func(), bool) {
+	tryList := func(list []ScoredCandidate, enforcePrefillHardCap bool) (ScoredCandidate, func(), func(), bool) {
 		if len(list) == 0 {
-			return ScoredCandidate{}, nil, false
+			return ScoredCandidate{}, nil, nil, false
 		}
 		sortByAlgorithm(list, algorithm)
 		for len(list) > 0 {
@@ -492,26 +623,69 @@ func (rt *meshRouter) selectAndAcquire(
 				continue
 			}
 
+			// Atomically reserve prefill tokens and re-verify hard cap so concurrent requests
+			// cannot race past max_prefill_tokens_in_flight.
+			_, effPfHard := effectiveSlicePrefillCaps(chosen.Candidate.Slice, norm, laneRatios)
+			reservedPrefill := int64(0)
+			if rt.metrics != nil && estPrefillToks > 0 {
+				after := rt.metrics.AddPrefillTokensInFlight(sliceID, estPrefillToks)
+				if enforcePrefillHardCap && effPfHard > 0 && after > int64(effPfHard) {
+					rt.metrics.AddPrefillTokensInFlight(sliceID, -estPrefillToks)
+					releaseBreaker()
+					sawPrefillHardCap = true
+					list = append(list[:idx], list[idx+1:]...)
+					continue
+				}
+				reservedPrefill = estPrefillToks
+			}
+
 			if rt.metrics != nil {
 				rt.metrics.IncInFlight(sliceID)
+			}
+
+			// Dekker barrier check: verify slice did not transition out of ACTIVE while acquiring.
+			if rt.residency != nil && !rt.residency.IsActive(sliceID) {
+				if rt.metrics != nil {
+					rt.metrics.DecInFlight(sliceID)
+					if reservedPrefill > 0 {
+						rt.metrics.AddPrefillTokensInFlight(sliceID, -reservedPrefill)
+					}
+				}
+				releaseBreaker()
+				list = append(list[:idx], list[idx+1:]...)
+				continue
+			}
+
+			var prefillOnce sync.Once
+			releasePrefill := func() {
+				prefillOnce.Do(func() {
+					if rt.metrics != nil && reservedPrefill > 0 {
+						rt.metrics.AddPrefillTokensInFlight(sliceID, -reservedPrefill)
+					}
+				})
 			}
 
 			var once sync.Once
 			release := func() {
 				once.Do(func() {
+					releasePrefill()
 					releaseBreaker()
 					if rt.metrics != nil {
 						rt.metrics.DecInFlight(sliceID)
 					}
 				})
 			}
-			return chosen, release, true
+			return chosen, release, releasePrefill, true
 		}
-		return ScoredCandidate{}, nil, false
+		return ScoredCandidate{}, nil, nil, false
 	}
 
-	if chosen, release, ok := tryList(eval.scored); ok {
-		return chosen, release, acquireOK
+	if chosen, release, releasePrefill, ok := tryList(eval.scored, true); ok {
+		return chosen, release, releasePrefill, acquireOK
+	}
+
+	if sawPrefillHardCap {
+		return ScoredCandidate{}, nil, nil, acquireAllSaturated
 	}
 
 	if len(eval.saturated) > 0 {
@@ -529,8 +703,8 @@ func (rt *meshRouter) selectAndAcquire(
 			}
 		}
 		if hasLiveSaturated {
-			if norm.FailFastOnAllSaturated {
-				return ScoredCandidate{}, nil, acquireAllSaturated
+			if eval.mustFailFast429 {
+				return ScoredCandidate{}, nil, nil, acquireAllSaturated
 			}
 			// Graceful fallback when non-saturated slices were breaker-OPEN but a saturated slice is live.
 			fallback := make([]ScoredCandidate, 0, len(eval.saturated))
@@ -539,13 +713,13 @@ func (rt *meshRouter) selectAndAcquire(
 					fallback = append(fallback, sc)
 				}
 			}
-			if chosen, release, ok := tryList(fallback); ok {
-				return chosen, release, acquireOK
+			if chosen, release, releasePrefill, ok := tryList(fallback, false); ok {
+				return chosen, release, releasePrefill, acquireOK
 			}
 		}
 	}
 
-	return ScoredCandidate{}, nil, acquireNoHealthy
+	return ScoredCandidate{}, nil, nil, acquireNoHealthy
 }
 
 // attemptPreCommit performs Phase 1 against ONE candidate slice.
@@ -560,9 +734,13 @@ func (rt *meshRouter) attemptPreCommit(
 	isStreamReq bool,
 ) (*preCommitResult, *preCommitError) {
 	// TRAP-13: Per-attempt immutable top-level JSON "model" rewrite without mutating reqBody.
+	targetUpstreamModel := cand.Pool.UpstreamModelID
+	if targetUpstreamModel == "" {
+		targetUpstreamModel = cand.Pool.ModelID
+	}
 	attemptBody := reqBody
-	if cand.Pool.UpstreamModelID != "" && cand.Pool.UpstreamModelID != reqModel {
-		rewritten, err := rewriteTopLevelModel(reqBody, cand.Pool.UpstreamModelID)
+	if targetUpstreamModel != "" && targetUpstreamModel != reqModel {
+		rewritten, err := rewriteTopLevelModel(reqBody, targetUpstreamModel)
 		if err != nil {
 			return nil, &preCommitError{
 				err:       err,
@@ -923,7 +1101,15 @@ func (rt *meshRouter) commitAndStream(
 	canaryDec canary.Decision,
 	prefixKeys []BlockHash,
 	releaseAttempt func(),
+	releasePrefill func(),
+	fallbackModelID string,
 ) {
+	// Release prefill token admission budget immediately upon TTFT / first SSE frame commit
+	// so long decode streams do not hold GPU prefill capacity.
+	if releasePrefill != nil {
+		releasePrefill()
+	}
+
 	rt.stats.activeStreams.Add(1)
 	defer func() {
 		rt.stats.activeStreams.Add(-1)
@@ -949,6 +1135,9 @@ func (rt *meshRouter) commitAndStream(
 		w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
 		if canaryDec.Role != "" && canaryDec.Role != canary.RoleNone {
 			w.Header().Set(HeaderCanaryRole, string(canaryDec.Role))
+		}
+		if fallbackModelID != "" {
+			w.Header().Set(HeaderFallbackModel, fallbackModelID)
 		}
 	}
 
@@ -1601,4 +1790,13 @@ func filterCandidatesByPool(cands []Candidate, poolID string) []Candidate {
 		}
 	}
 	return out
+}
+
+func parseBoolHeader(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes":
+		return true
+	default:
+		return false
+	}
 }

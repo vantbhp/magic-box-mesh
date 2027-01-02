@@ -208,6 +208,7 @@ func MergeNodeFragments(base *MeshConfig, fragments []*NodeFragment) error {
 			if existingPos, exists := modelIdx[m.ModelID]; exists {
 				existing := &base.Models[existingPos]
 				existing.PoolIDs = unionStringsDeterministic(existing.PoolIDs, m.PoolIDs)
+				existing.FallbackModels = unionStringsDeterministic(existing.FallbackModels, m.FallbackModels)
 				existing.Aliases = unionStringsDeterministic(existing.Aliases, m.Aliases)
 				existing.Capabilities = unionStringsDeterministic(existing.Capabilities, m.Capabilities)
 				existing.APIProtocols = unionStringsDeterministic(existing.APIProtocols, m.APIProtocols)
@@ -220,6 +221,7 @@ func MergeNodeFragments(base *MeshConfig, fragments []*NodeFragment) error {
 			} else {
 				cp := m
 				cp.PoolIDs = unionStringsDeterministic(nil, m.PoolIDs)
+				cp.FallbackModels = unionStringsDeterministic(nil, m.FallbackModels)
 				cp.Aliases = unionStringsDeterministic(nil, m.Aliases)
 				cp.Capabilities = unionStringsDeterministic(nil, m.Capabilities)
 				cp.APIProtocols = unionStringsDeterministic(nil, m.APIProtocols)

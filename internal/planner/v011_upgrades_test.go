@@ -31,7 +31,7 @@ func TestContract_MagicBoxNodeV1SchemaMatchesEnums(t *testing.T) {
 		Defs map[string]struct {
 			Enum       []string `json:"enum"`
 			Properties map[string]struct {
-				Enum []string `json:"enum"`
+				Enum []any `json:"enum"`
 			} `json:"properties"`
 		} `json:"$defs"`
 	}
@@ -119,8 +119,24 @@ func TestContract_MagicBoxNodeV1SchemaMatchesEnums(t *testing.T) {
 		"openai_embeddings",
 		"anthropic_messages",
 	})
-	assertEnumSet("PoolConfig.engine", doc.Defs["PoolConfig"].Properties["engine"].Enum, []string{
+	var engineEnums []string
+	for _, raw := range doc.Defs["PoolConfig"].Properties["engine"].Enum {
+		if s, ok := raw.(string); ok {
+			engineEnums = append(engineEnums, s)
+		}
+	}
+	assertEnumSet("PoolConfig.engine", engineEnums, []string{
 		"sglang", "vllm", "vllm-neuron", "nxdi_custom", "jetstream", "generic",
+	})
+	assertEnumSet("ResidencyPolicy", doc.Defs["ResidencyPolicy"].Enum, []string{
+		string(planner.ResidencyActive),
+		string(planner.ResidencyWarmStandbyL1),
+		string(planner.ResidencyColdStandbyL2),
+	})
+	assertEnumSet("SleepBackend", doc.Defs["SleepBackend"].Enum, []string{
+		string(planner.SleepBackendVLLM),
+		string(planner.SleepBackendSGLang),
+		string(planner.SleepBackendNone),
 	})
 }
 

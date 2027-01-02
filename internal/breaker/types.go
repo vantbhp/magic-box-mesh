@@ -64,6 +64,7 @@ type SliceBreakerStatus struct {
 	SliceID            string    `json:"slice_id"`
 	State              State     `json:"state"`
 	Degraded           bool      `json:"degraded"`
+	Sleeping           bool      `json:"sleeping,omitempty"`
 	EWMATTFTMs         float64   `json:"ewma_ttft_ms,omitempty"`
 	BaselineTTFTMs     float64   `json:"baseline_ttft_ms,omitempty"`
 	SlowBurnSamples    int       `json:"slow_burn_samples,omitempty"`
@@ -105,6 +106,7 @@ type BreakerController interface {
 	RecordOutcome(sliceID string, outcome RequestOutcome)
 	ObserveTelemetry(sliceID string, sample TelemetrySample)
 	NotifyScrapeHealth(sliceID string, healthy bool)
+	SetSliceSleeping(sliceID string, sleeping bool)
 	SetOnTrip(fn func(sliceID string, reason string))
 	ForceOpen(sliceID string, reason string) error
 	ForceDrain(sliceID string, reason string) error

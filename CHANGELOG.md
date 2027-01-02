@@ -2,11 +2,19 @@
 
 All notable changes to **`magic-box-mesh`** are documented in this file.
 
-## [Unreleased] - v0.1.3 Backlog
+## [v0.1.3-gate1] - 2027-01-02
 
-### Planned (Non-Blocking Polish from `v0.1.2-gate2` Silicon Run)
-- **`ObserveTelemetry` wall-clock `last_transition_at` (`internal/breaker/fsm.go`):** Use `m.now()` instead of `sample.ObservedAt` (timestamp of the last successful scrape) when tripping `OPEN` on `scrape_and_stream_stall`, so `last_transition_at` matches the exact wall-clock trip time.
-- **Local `in_flight` burst accounting for `queue_hard_cap` (`internal/router`):** Factor local mesh `in_flight` requests directly into `queue_hard_cap` admission gating alongside `scraped_waiting` so simultaneous first-wave bursts arriving before the first `500ms` Prometheus scrape are shed immediately via HTTP `429` rather than queueing into `22`-slot hybrid Mamba engines (logged from `66` initial-burst aborts in Phase 2B of [chaos_test_report_v012.md](benchmarks/h100nvl_chaos/chaos_test_report_v012.md)).
+### Added
+- **Agentic Prefill-Token Admission Control (`internal/telemetry`, `internal/router`):** Added atomic `LocalPrefillTokensInFlight` and `AddPrefillTokensInFlight` tracking with `prefill_tokens_soft_cap` and `max_prefill_tokens_in_flight` (global + per-slice override). Tokens are reserved atomically inside `selectAndAcquire` and released via `sync.Once` immediately upon TTFT / first SSE frame commit (or pre-commit error/cancel), freeing GPU prefill capacity while decode streams continue.
+- **Priority Lanes QoS Shedding (`internal/planner`, `internal/router`):** Added optional `routing.priority_lanes` (`realtime > standard > batch`, default ratios `1.00 / 0.90 / 0.75`) scaling effective KV, queue, and prefill caps per SLA lane and exporting `magic_box_mesh_priority_shed_429_total{lane="..."}`.
+- **Tenant-Isolated KV Prefix Namespacing (`internal/router/prefix.go`):** Added `ExtractKeysWithNamespace(tenantNS, ...)` folding trusted `X-MagicBox-Tenant-Namespace` headers into the initial SHA-256 chain state so identical prompts from distinct tenants produce completely disjoint `BlockHash` chains.
+- **Controlled `fallback_models` Traversal (`internal/planner`, `internal/router`):** Added cycle-checked `models[].fallback_models`, `routing.allow_model_fallback`, and trust-gated `X-MagicBox-Strict-Model`. Traverses up to depth `3` loop-safely only on `OPEN` / `SLEEPING` / `DRAINING` / `NO_HEALTHY` (never on upstream `4xx`), rewrites top-level JSON `"model"` to the fallback target's `upstream_model_id` (or `model_id`), increments `magic_box_mesh_model_fallbacks_total`, and exposes `X-MagicBox-Fallback-Model` only when `expose_debug_headers: true`.
+- **Bare-Metal GPU Residency FSM & vMotion Admin API (`internal/router/residency.go`, `admin.go`):** Added thread-safe per-slice residency states (`ACTIVE`, `DRAINING`, `SLEEPING_L1`, `SLEEPING_L2`, `WAKING`, `COLD`), excluded non-`ACTIVE` slices from routing, synchronized sleep suppression across breaker and telemetry scraper, and added `requireAdminAuth`-guarded `GET /admin/v1/slice/{id}/status` and `POST /admin/v1/slice/{id}/{drain,sleep,wake}` (enforcing HTTP `409 Conflict` when sleeping non-draining or in-flight slices and O(1) prefix generation invalidation). Exported `magic_box_mesh_slice_prefill_tokens_in_flight` and `magic_box_mesh_slice_residency_state`.
+- **Zero-Dependency `magic-box-mesh top` Console (`cmd/magic-box-mesh/cmd_top.go`):** Pure-Go interactive TUI and `--once` / `--json` CLI monitor over the Admin API with `--admin-key-env`, live residency/breaker/prefill/KV/latency table, and operator hotkeys (`j`/`k`/arrows, `d` drain, `r` breaker reset, `R` hot-reload, `q` quit) while preserving single-dependency `go.mod`.
+
+### Fixed
+- **`ObserveTelemetry` Wall-Clock Transition Timestamp (`internal/breaker/fsm.go`):** Stamped `last_transition_at` and cooldown deadlines with wall-clock `m.now()` on `scrape_and_stream_stall` transitions while keeping `sample.ObservedAt` strictly as telemetry metadata.
+- **Residency Sleep Suppression (`internal/breaker/fsm.go`, `internal/telemetry/scraper.go`):** Added `SetSliceSleeping` on `BreakerController` / `FSMManager` and `Scraper` so sleeping slices never trigger false scrape-stall trips or scrape-failure penalties.
 
 ## [v0.1.2-gate2] - 2027-01-01
 

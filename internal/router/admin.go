@@ -4,6 +4,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -22,7 +23,28 @@ import (
 	"github.com/vantbhp/magic-box-mesh/internal/telemetry"
 )
 
+const (
+	defaultSliceDrainTimeoutMs = 30000
+	maxSliceDrainTimeoutMs     = 300000
+)
+
 type adminReasonRequest struct {
+	Reason string `json:"reason"`
+}
+
+type adminSliceDrainRequest struct {
+	TimeoutMs int    `json:"timeout_ms"`
+	Wait      *bool  `json:"wait"`
+	Reason    string `json:"reason"`
+}
+
+type adminSliceSleepRequest struct {
+	Level  int    `json:"level"`
+	Reason string `json:"reason"`
+}
+
+type adminSliceWakeRequest struct {
+	Ready  *bool  `json:"ready"`
 	Reason string `json:"reason"`
 }
 
@@ -37,6 +59,7 @@ type adminStateResponse struct {
 	Slices            map[string]telemetry.SliceMetricsSnapshot `json:"slices"`
 	Breakers          map[string]breaker.SliceBreakerStatus     `json:"breakers"`
 	Canaries          map[string]canary.ExperimentStatus        `json:"canaries"`
+	Residency         map[string]ResidencySliceStatus           `json:"residency"`
 	TimestampUTC      string                                    `json:"timestamp_utc"`
 }
 
@@ -60,6 +83,12 @@ func (rt *meshRouter) buildAdminMux() *http.ServeMux {
 	mux.HandleFunc("POST /admin/v1/breaker/{id}/reset", rt.requireAdminAuth(rt.handleAdminBreakerReset))
 	mux.HandleFunc("POST /admin/v1/canary/{id}/rollback", rt.requireAdminAuth(rt.handleAdminCanaryRollback))
 	mux.HandleFunc("POST /admin/v1/canary/{id}/resume", rt.requireAdminAuth(rt.handleAdminCanaryResume))
+
+	// Per-slice GPU residency (vMotion drain / sleep / wake) endpoints.
+	mux.HandleFunc("GET /admin/v1/slice/{id}/status", rt.requireAdminAuth(rt.handleAdminSliceStatus))
+	mux.HandleFunc("POST /admin/v1/slice/{id}/drain", rt.requireAdminAuth(rt.handleAdminSliceDrain))
+	mux.HandleFunc("POST /admin/v1/slice/{id}/sleep", rt.requireAdminAuth(rt.handleAdminSliceSleep))
+	mux.HandleFunc("POST /admin/v1/slice/{id}/wake", rt.requireAdminAuth(rt.handleAdminSliceWake))
 
 	return mux
 }
@@ -239,6 +268,10 @@ func (rt *meshRouter) handleAdminState(w http.ResponseWriter, _ *http.Request) {
 	if rt.canaries != nil {
 		canariesSnap = rt.canaries.SnapshotAll()
 	}
+	residencySnap := map[string]ResidencySliceStatus{}
+	if rt.residency != nil {
+		residencySnap = rt.residency.SnapshotAll()
+	}
 	prefixBlocks := 0
 	if rt.prefix != nil {
 		prefixBlocks = rt.prefix.Size()
@@ -255,6 +288,7 @@ func (rt *meshRouter) handleAdminState(w http.ResponseWriter, _ *http.Request) {
 		Slices:            slicesSnap,
 		Breakers:          breakersSnap,
 		Canaries:          canariesSnap,
+		Residency:         residencySnap,
 		TimestampUTC:      rt.clock().UTC().Format(time.RFC3339),
 	}
 	writeJSONResponse(w, http.StatusOK, resp)
@@ -358,6 +392,17 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 	b.WriteString("# TYPE magic_box_mesh_rejected_413_total counter\n")
 	fmt.Fprintf(&b, "magic_box_mesh_rejected_413_total %d\n", stats.Rejected413)
 
+	b.WriteString("# HELP magic_box_mesh_model_fallbacks_total Requests transparently rerouted to a configured fallback model.\n")
+	b.WriteString("# TYPE magic_box_mesh_model_fallbacks_total counter\n")
+	fmt.Fprintf(&b, "magic_box_mesh_model_fallbacks_total %d\n", stats.ModelFallbacks)
+
+	b.WriteString("# HELP magic_box_mesh_priority_shed_429_total Requests shed with HTTP 429 by SLA priority lane.\n")
+	b.WriteString("# TYPE magic_box_mesh_priority_shed_429_total counter\n")
+	for _, lane := range []planner.SLATier{planner.SLARealtime, planner.SLAStandard, planner.SLABatch} {
+		cnt := stats.PriorityShed429[string(lane)]
+		fmt.Fprintf(&b, "magic_box_mesh_priority_shed_429_total{lane=\"%s\"} %d\n", escapePromLabel(string(lane)), cnt)
+	}
+
 	b.WriteString("# HELP magic_box_mesh_config_reloads_total Total successful zero-downtime configuration reloads.\n")
 	b.WriteString("# TYPE magic_box_mesh_config_reloads_total counter\n")
 	fmt.Fprintf(&b, "magic_box_mesh_config_reloads_total %d\n", rt.reloadCount.Load())
@@ -390,6 +435,13 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 			for _, id := range ids {
 				esc := escapePromLabel(id)
 				fmt.Fprintf(&b, "magic_box_mesh_slice_in_flight{slice_id=\"%s\"} %d\n", esc, rt.metrics.LocalInFlight(id))
+			}
+
+			b.WriteString("# HELP magic_box_mesh_slice_prefill_tokens_in_flight Local proxy prefill tokens in flight per slice.\n")
+			b.WriteString("# TYPE magic_box_mesh_slice_prefill_tokens_in_flight gauge\n")
+			for _, id := range ids {
+				esc := escapePromLabel(id)
+				fmt.Fprintf(&b, "magic_box_mesh_slice_prefill_tokens_in_flight{slice_id=\"%s\"} %d\n", esc, rt.metrics.LocalPrefillTokensInFlight(id))
 			}
 
 			b.WriteString("# HELP magic_box_mesh_slice_kv_usage Observed KV cache utilization ratio per slice.\n")
@@ -435,6 +487,31 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 					}
 					fmt.Fprintf(&b, "magic_box_mesh_slice_breaker_state{slice_id=\"%s\",state=\"%s\"} %d\n",
 						esc, escapePromLabel(string(bs)), val)
+				}
+			}
+		}
+	}
+
+	if rt.residency != nil {
+		rSnaps := rt.residency.SnapshotAll()
+		ids := make([]string, 0, len(rSnaps))
+		for id := range rSnaps {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		if len(ids) > 0 {
+			b.WriteString("# HELP magic_box_mesh_slice_residency_state Current GPU residency state indicator per slice.\n")
+			b.WriteString("# TYPE magic_box_mesh_slice_residency_state gauge\n")
+			for _, id := range ids {
+				st := rSnaps[id]
+				esc := escapePromLabel(id)
+				for _, rs := range AllResidencyStates {
+					val := 0
+					if st.State == rs {
+						val = 1
+					}
+					fmt.Fprintf(&b, "magic_box_mesh_slice_residency_state{slice_id=\"%s\",state=\"%s\"} %d\n",
+						esc, escapePromLabel(string(rs)), val)
 				}
 			}
 		}
@@ -615,6 +692,291 @@ func (rt *meshRouter) handleAdminCanaryResume(w http.ResponseWriter, r *http.Req
 		"experiment_id": expID,
 		"action":        "resume",
 	})
+}
+
+func (rt *meshRouter) handleAdminSliceStatus(w http.ResponseWriter, r *http.Request) {
+	if rt.residency == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+			"residency_unavailable", "residency manager is not configured")
+		return
+	}
+	sliceID := strings.TrimSpace(r.PathValue("id"))
+	st, ok := rt.residency.Snapshot(sliceID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "not_found", "unknown_slice",
+			fmt.Sprintf("unknown slice %q", sliceID))
+		return
+	}
+
+	var localInFlight, prefillTokens int64
+	if rt.metrics != nil {
+		localInFlight = rt.metrics.LocalInFlight(sliceID)
+		prefillTokens = rt.metrics.LocalPrefillTokensInFlight(sliceID)
+	}
+	var breakerState breaker.State
+	if rt.breakers != nil {
+		if bSt, bOK := rt.breakers.Status(sliceID); bOK {
+			breakerState = bSt.State
+		}
+	}
+
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"slice_id":                       st.SliceID,
+		"state":                          st.State,
+		"sleep_level":                    st.SleepLevel,
+		"reason":                         st.Reason,
+		"last_transition_at":             st.LastTransitionAt,
+		"local_in_flight":                localInFlight,
+		"local_prefill_tokens_in_flight": prefillTokens,
+		"breaker_state":                  breakerState,
+	})
+}
+
+func (rt *meshRouter) handleAdminSliceDrain(w http.ResponseWriter, r *http.Request) {
+	if rt.residency == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+			"residency_unavailable", "residency manager is not configured")
+		return
+	}
+	sliceID := strings.TrimSpace(r.PathValue("id"))
+
+	var payload adminSliceDrainRequest
+	if err := readOptionalJSONBody(w, r, &payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+
+	reason := strings.TrimSpace(payload.Reason)
+	if reason == "" {
+		reason = "admin slice drain"
+	}
+	wait := true
+	if payload.Wait != nil {
+		wait = *payload.Wait
+	}
+	timeoutMs := payload.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = defaultSliceDrainTimeoutMs
+	}
+	if timeoutMs > maxSliceDrainTimeoutMs {
+		timeoutMs = maxSliceDrainTimeoutMs
+	}
+
+	st, err := rt.residency.SetDraining(sliceID, reason)
+	if err != nil {
+		if errors.Is(err, ErrUnknownResidencySlice) {
+			writeJSONError(w, http.StatusNotFound, "not_found", "unknown_slice", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "internal_error", "residency_error", err.Error())
+		return
+	}
+
+	var inFlight int64
+	if rt.metrics != nil {
+		inFlight = rt.metrics.LocalInFlight(sliceID)
+	}
+
+	if wait && rt.metrics != nil && inFlight > 0 {
+		waitCtx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutMs)*time.Millisecond)
+		waitErr := rt.residency.WaitForDrain(waitCtx, sliceID, rt.metrics.LocalInFlight)
+		cancel()
+		inFlight = rt.metrics.LocalInFlight(sliceID)
+		if waitErr != nil {
+			writeJSONResponse(w, http.StatusGatewayTimeout, map[string]any{
+				"error": map[string]string{
+					"type":    "timeout_error",
+					"code":    "drain_timeout",
+					"message": fmt.Sprintf("slice %q still has local_in_flight=%d after %dms", sliceID, inFlight, timeoutMs),
+				},
+				"slice_id":        sliceID,
+				"state":           st.State,
+				"drained":         false,
+				"local_in_flight": inFlight,
+			})
+			return
+		}
+	}
+
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"slice_id":        sliceID,
+		"action":          "drain",
+		"state":           st.State,
+		"drained":         inFlight == 0,
+		"local_in_flight": inFlight,
+		"reason":          reason,
+	})
+}
+
+func (rt *meshRouter) handleAdminSliceSleep(w http.ResponseWriter, r *http.Request) {
+	if rt.residency == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+			"residency_unavailable", "residency manager is not configured")
+		return
+	}
+	sliceID := strings.TrimSpace(r.PathValue("id"))
+
+	var payload adminSliceSleepRequest
+	if err := readOptionalJSONBody(w, r, &payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+
+	level := payload.Level
+	if level == 0 {
+		level = rt.defaultSleepLevelForSlice(sliceID)
+	}
+	if level != 1 && level != 2 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_sleep_level",
+			fmt.Sprintf("sleep level must be 1 or 2, got %d", level))
+		return
+	}
+
+	reason := strings.TrimSpace(payload.Reason)
+	if reason == "" {
+		reason = fmt.Sprintf("admin slice sleep level %d", level)
+	}
+
+	var inFlightFn func(string) int64
+	if rt.metrics != nil {
+		inFlightFn = rt.metrics.LocalInFlight
+	}
+
+	st, err := rt.residency.MarkSleepingFromDraining(sliceID, level, reason, inFlightFn)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrUnknownResidencySlice):
+			writeJSONError(w, http.StatusNotFound, "not_found", "unknown_slice", err.Error())
+		case errors.Is(err, ErrSliceNotDraining):
+			writeJSONError(w, http.StatusConflict, "conflict_error", "slice_not_draining", err.Error())
+		case errors.Is(err, ErrSliceInFlightNonZero):
+			writeJSONError(w, http.StatusConflict, "conflict_error", "slice_in_flight_nonzero", err.Error())
+		case errors.Is(err, ErrInvalidSleepLevel):
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_sleep_level", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "residency_error", err.Error())
+		}
+		return
+	}
+
+	// Invalidate prefix affinity for this slice in O(1) and suppress breaker/scraper false trips.
+	if rt.prefix != nil {
+		rt.prefix.BumpSliceGeneration(sliceID)
+	}
+	rt.notifySliceSleep(sliceID, true)
+
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"slice_id":    sliceID,
+		"action":      "sleep",
+		"state":       st.State,
+		"sleep_level": st.SleepLevel,
+		"reason":      reason,
+	})
+}
+
+func (rt *meshRouter) handleAdminSliceWake(w http.ResponseWriter, r *http.Request) {
+	if rt.residency == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+			"residency_unavailable", "residency manager is not configured")
+		return
+	}
+	sliceID := strings.TrimSpace(r.PathValue("id"))
+
+	var payload adminSliceWakeRequest
+	if err := readOptionalJSONBody(w, r, &payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+
+	ready := true
+	if payload.Ready != nil {
+		ready = *payload.Ready
+	}
+	reason := strings.TrimSpace(payload.Reason)
+	if reason == "" {
+		if ready {
+			reason = "admin slice wake ready"
+		} else {
+			reason = "admin slice waking"
+		}
+	}
+
+	if !ready {
+		st, err := rt.residency.MarkWaking(sliceID, reason)
+		if err != nil {
+			if errors.Is(err, ErrUnknownResidencySlice) {
+				writeJSONError(w, http.StatusNotFound, "not_found", "unknown_slice", err.Error())
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "residency_error", err.Error())
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, map[string]any{
+			"slice_id": sliceID,
+			"action":   "wake",
+			"ready":    false,
+			"state":    st.State,
+			"reason":   reason,
+		})
+		return
+	}
+
+	if _, ok := rt.residency.Snapshot(sliceID); !ok {
+		writeJSONError(w, http.StatusNotFound, "not_found", "unknown_slice",
+			fmt.Sprintf("unknown slice %q", sliceID))
+		return
+	}
+
+	// Clear sleep suppression and reset breaker cleanly before restoring ACTIVE eligibility.
+	rt.notifySliceSleep(sliceID, false)
+	if rt.breakers != nil {
+		_ = rt.breakers.Reset(sliceID)
+	}
+	st, err := rt.residency.MarkActive(sliceID, reason)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal_error", "residency_error", err.Error())
+		return
+	}
+
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"slice_id": sliceID,
+		"action":   "wake",
+		"ready":    true,
+		"state":    st.State,
+		"reason":   reason,
+	})
+}
+
+func (rt *meshRouter) defaultSleepLevelForSlice(sliceID string) int {
+	snap := rt.snap.Load()
+	if snap != nil && snap.cfg != nil {
+		for _, p := range snap.cfg.Pools {
+			for _, sl := range p.Slices {
+				if sl.SliceID == sliceID && sl.SleepMode != nil && (sl.SleepMode.DefaultLevel == 1 || sl.SleepMode.DefaultLevel == 2) {
+					return sl.SleepMode.DefaultLevel
+				}
+			}
+		}
+	}
+	return 1
+}
+
+func readOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	limited := http.MaxBytesReader(w, r.Body, int64(maxAdminBodyBytes))
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		return fmt.Errorf("read request body: %w", err)
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("decode JSON body: %w", err)
+	}
+	return nil
 }
 
 func parseOptionalReason(w http.ResponseWriter, r *http.Request, fallback string) string {

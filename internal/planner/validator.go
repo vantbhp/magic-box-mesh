@@ -71,6 +71,12 @@ var (
 		AdapterSGLang: true, AdapterVLLM: true, AdapterVLLMNeuron: true,
 		AdapterNKIGateway: true, AdapterGeneric: true, AdapterPassiveOnly: true,
 	}
+	validResidencyPolicies = map[ResidencyPolicy]bool{
+		"": true, ResidencyActive: true, ResidencyWarmStandbyL1: true, ResidencyColdStandbyL2: true,
+	}
+	validSleepBackends = map[SleepBackend]bool{
+		"": true, SleepBackendVLLM: true, SleepBackendSGLang: true, SleepBackendNone: true,
+	}
 	validServingRoles = map[string]bool{
 		"": true, "unified": true, "prefill": true, "decode": true,
 	}
@@ -313,6 +319,28 @@ func (v *validatorCtx) checkGuard06IDsAndRefs() {
 			if !validServingRoles[sl.ServingRole] {
 				v.add(GuardCode06, SeverityError, slScope, fmt.Sprintf("invalid serving_role %q", sl.ServingRole), "Use unified, prefill, or decode")
 			}
+			if !validResidencyPolicies[sl.ResidencyPolicy] {
+				v.add(GuardCode06, SeverityError, slScope+".residency_policy",
+					fmt.Sprintf("invalid residency_policy %q", sl.ResidencyPolicy),
+					"Use one of: active, warm_standby_l1, cold_standby_l2")
+			}
+			if sl.SleepMode != nil {
+				if !validSleepBackends[sl.SleepMode.Backend] {
+					v.add(GuardCode06, SeverityError, slScope+".sleep_mode.backend",
+						fmt.Sprintf("invalid sleep_mode.backend %q", sl.SleepMode.Backend),
+						"Use one of: vllm_sleep, sglang_memory_saver, none")
+				}
+				if sl.SleepMode.Enabled && (sl.SleepMode.Backend == "" || sl.SleepMode.Backend == SleepBackendNone) {
+					v.add(GuardCode06, SeverityError, slScope+".sleep_mode",
+						"sleep_mode.enabled=true requires backend vllm_sleep or sglang_memory_saver (not none/empty)",
+						"Set sleep_mode.backend to vllm_sleep or sglang_memory_saver, or set enabled: false")
+				}
+				if sl.SleepMode.DefaultLevel != 0 && sl.SleepMode.DefaultLevel != 1 && sl.SleepMode.DefaultLevel != 2 {
+					v.add(GuardCode06, SeverityError, slScope+".sleep_mode.default_level",
+						fmt.Sprintf("invalid sleep_mode.default_level %d (must be 1 or 2)", sl.SleepMode.DefaultLevel),
+						"Set sleep_mode.default_level to 1 (offload to Host RAM) or 2 (discard weights and KV)")
+				}
+			}
 		}
 	}
 
@@ -391,7 +419,30 @@ func (v *validatorCtx) checkGuard06IDsAndRefs() {
 					"Ensure pool.model_id matches the referencing model_id")
 			}
 		}
+		seenFallback := make(map[string]bool, len(m.FallbackModels))
+		for _, fb := range m.FallbackModels {
+			if fb == m.ModelID {
+				v.add(GuardCode06, SeverityError, scope+".fallback_models",
+					fmt.Sprintf("model %q cannot reference itself in fallback_models", m.ModelID),
+					"Remove self-reference from fallback_models")
+				continue
+			}
+			if seenFallback[fb] {
+				v.add(GuardCode06, SeverityError, scope+".fallback_models",
+					fmt.Sprintf("duplicate fallback model %q in model %q", fb, m.ModelID),
+					"List each fallback model at most once")
+				continue
+			}
+			seenFallback[fb] = true
+			if _, ok := v.models[fb]; !ok {
+				v.add(GuardCode06, SeverityError, scope+".fallback_models",
+					fmt.Sprintf("references unknown fallback model %q", fb),
+					"Declare the fallback model in models[] or remove it from fallback_models")
+			}
+		}
 	}
+
+	v.checkFallbackModelCycles()
 
 	seenExp := make(map[string]bool)
 	for _, exp := range cfg.Canary.Experiments {
@@ -457,6 +508,72 @@ func (v *validatorCtx) checkGuard03HardwareAlignment() {
 			v.add(GuardCode03, SeverityError, scope,
 				fmt.Sprintf("hbm_gib_per_device %.2f exceeds verified %.2f GiB capacity of %s", n.HBMGiBPerDevice, prof.HBMGiBPerAccelerator, prof.SKU),
 				fmt.Sprintf("Set hbm_gib_per_device <= %.2f GiB", prof.HBMGiBPerAccelerator))
+		}
+		if isInvalidFloat(n.HostRAMGiB) || n.HostRAMGiB < 0 {
+			v.add(GuardCode03, SeverityError, scope+".host_ram_gib",
+				fmt.Sprintf("host_ram_gib must be finite and >= 0, got %v", n.HostRAMGiB),
+				"Set a positive binary GiB host_ram_gib or omit it")
+		}
+		if isInvalidFloat(n.HostRAMReserveGiB) || n.HostRAMReserveGiB < 0 {
+			v.add(GuardCode03, SeverityError, scope+".host_ram_reserve_gib",
+				fmt.Sprintf("host_ram_reserve_gib must be finite and >= 0, got %v", n.HostRAMReserveGiB),
+				"Set a non-negative binary GiB host_ram_reserve_gib or omit it")
+		} else if n.HostRAMGiB > 0 && n.HostRAMReserveGiB > n.HostRAMGiB {
+			v.add(GuardCode03, SeverityError, scope+".host_ram_reserve_gib",
+				fmt.Sprintf("host_ram_reserve_gib %.2f exceeds host_ram_gib %.2f", n.HostRAMReserveGiB, n.HostRAMGiB),
+				"Keep host_ram_reserve_gib <= host_ram_gib")
+		}
+	}
+}
+
+func (v *validatorCtx) checkFallbackModelCycles() {
+	const (
+		visitUnseen = 0
+		visitActive = 1
+		visitDone   = 2
+	)
+	modelIDs := make([]string, 0, len(v.models))
+	for id := range v.models {
+		modelIDs = append(modelIDs, id)
+	}
+	sort.Strings(modelIDs)
+
+	color := make(map[string]int, len(modelIDs))
+	reportedEdges := make(map[string]bool)
+
+	var dfs func(u string, stack []string)
+	dfs = func(u string, stack []string) {
+		color[u] = visitActive
+		stack = append(stack, u)
+		mod := v.models[u]
+		for _, nxt := range mod.FallbackModels {
+			if nxt == u {
+				continue
+			}
+			if _, exists := v.models[nxt]; !exists {
+				continue
+			}
+			switch color[nxt] {
+			case visitActive:
+				edgeKey := u + "->" + nxt
+				if !reportedEdges[edgeKey] {
+					reportedEdges[edgeKey] = true
+					startIdx := slices.Index(stack, nxt)
+					cyclePath := append(slices.Clone(stack[startIdx:]), nxt)
+					v.add(GuardCode06, SeverityError, "model:"+u+".fallback_models",
+						fmt.Sprintf("cyclic fallback_models detected: %s", strings.Join(cyclePath, " -> ")),
+						"Break the fallback_models cycle so fallback chains form a strict DAG")
+				}
+			case visitUnseen:
+				dfs(nxt, stack)
+			}
+		}
+		color[u] = visitDone
+	}
+
+	for _, id := range modelIDs {
+		if color[id] == visitUnseen {
+			dfs(id, nil)
 		}
 	}
 }
@@ -881,15 +998,19 @@ func (v *validatorCtx) validateNVIDIASlice(
 		}
 	}
 
+	isStandby := sl.ResidencyPolicy == ResidencyWarmStandbyL1 || sl.ResidencyPolicy == ResidencyColdStandbyL2
+
 	switch hs.Kind {
 	case "nvidia_exclusive":
-		for _, g := range hs.GPUIndices {
-			if owner, taken := exclusiveOwner[node.NodeID][g]; taken {
-				v.add(GuardCode04, SeverityError, scope,
-					fmt.Sprintf("exclusive GPU %d on node %q is already assigned to slice %q", g, node.NodeID, owner),
-					"Assign disjoint gpu_indices to exclusive slices")
-			} else {
-				exclusiveOwner[node.NodeID][g] = sl.SliceID
+		if !isStandby {
+			for _, g := range hs.GPUIndices {
+				if owner, taken := exclusiveOwner[node.NodeID][g]; taken {
+					v.add(GuardCode04, SeverityError, scope,
+						fmt.Sprintf("exclusive GPU %d on node %q is already assigned to slice %q", g, node.NodeID, owner),
+						"Assign disjoint gpu_indices to exclusive slices")
+				} else {
+					exclusiveOwner[node.NodeID][g] = sl.SliceID
+				}
 			}
 		}
 		if sl.Parallelism.TP*sl.Parallelism.PP > len(hs.GPUIndices) {
@@ -1018,8 +1139,16 @@ func (v *validatorCtx) validateNVIDIASlice(
 			v.add(GuardCode04, SeverityError, scope, "mps_pinned_mem_limit_gib must be > 0 for nvidia_mps", "Set a positive mps_pinned_mem_limit_gib")
 		}
 		gpuIdx := hs.GPUIndices[0]
-		mpsMemSum[node.NodeID][gpuIdx] += hs.MPSPinnedMemLimitGiB
-		mpsThreadSum[node.NodeID][gpuIdx] += hs.MPSActiveThreadPct
+		if isStandby {
+			if hs.MPSPinnedMemLimitGiB > node.HBMGiBPerDevice+0.05 {
+				v.add(GuardCode04, SeverityError, scope,
+					fmt.Sprintf("standby MPS pinned memory %.2f GiB exceeds GPU HBM %.2f GiB", hs.MPSPinnedMemLimitGiB, node.HBMGiBPerDevice),
+					"Reduce mps_pinned_mem_limit_gib within physical GPU HBM capacity")
+			}
+		} else {
+			mpsMemSum[node.NodeID][gpuIdx] += hs.MPSPinnedMemLimitGiB
+			mpsThreadSum[node.NodeID][gpuIdx] += hs.MPSActiveThreadPct
+		}
 
 	case "nvidia_static_colocated":
 		expectedGPUs := sl.Parallelism.TP * sl.Parallelism.PP * sl.Parallelism.DP
@@ -1042,8 +1171,16 @@ func (v *validatorCtx) validateNVIDIASlice(
 			}
 		}
 		perGPUHBM := sl.HBMBudgetGiB / float64(len(hs.GPUIndices))
-		for _, g := range hs.GPUIndices {
-			colocatedHBM[node.NodeID][g] += perGPUHBM
+		if isStandby {
+			if perGPUHBM > node.HBMGiBPerDevice+0.05 {
+				v.add(GuardCode04, SeverityError, scope,
+					fmt.Sprintf("standby nvidia_static_colocated per-GPU HBM budget %.2f GiB exceeds GPU HBM %.2f GiB", perGPUHBM, node.HBMGiBPerDevice),
+					"Reduce hbm_budget_gib so the standby slice fits in physical GPU HBM when woken")
+			}
+		} else {
+			for _, g := range hs.GPUIndices {
+				colocatedHBM[node.NodeID][g] += perGPUHBM
+			}
 		}
 	}
 }
@@ -1512,6 +1649,20 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 			fmt.Sprintf("invalid queue caps (soft=%d hard=%d): require queue_soft_cap < queue_hard_cap when both are > 0", n.QueueSoftCap, n.QueueHardCap),
 			"Set queue_soft_cap strictly lower than queue_hard_cap")
 	}
+	if n.PrefillTokensSoftCap < 0 || n.MaxPrefillTokensInFlight < 0 {
+		v.add(GuardCode07, SeverityError, "routing.normalization.prefill_caps",
+			fmt.Sprintf("prefill token caps must be >= 0 (got soft=%d max=%d)", n.PrefillTokensSoftCap, n.MaxPrefillTokensInFlight),
+			"Set non-negative prefill_tokens_soft_cap and max_prefill_tokens_in_flight (0 disables)")
+	} else if n.PrefillTokensSoftCap > 0 && n.MaxPrefillTokensInFlight > 0 && n.PrefillTokensSoftCap > n.MaxPrefillTokensInFlight {
+		v.add(GuardCode07, SeverityError, "routing.normalization.prefill_caps",
+			fmt.Sprintf("invalid prefill token caps (soft=%d max=%d): require prefill_tokens_soft_cap <= max_prefill_tokens_in_flight", n.PrefillTokensSoftCap, n.MaxPrefillTokensInFlight),
+			"Set prefill_tokens_soft_cap <= max_prefill_tokens_in_flight")
+	}
+	if r.PriorityLanes != nil {
+		v.validatePriorityLaneBudget("routing.priority_lanes.realtime", r.PriorityLanes.Realtime)
+		v.validatePriorityLaneBudget("routing.priority_lanes.standard", r.PriorityLanes.Standard)
+		v.validatePriorityLaneBudget("routing.priority_lanes.batch", r.PriorityLanes.Batch)
+	}
 	if isInvalidFloat(n.LatencyRefTTFTMs) || n.LatencyRefTTFTMs < 0 {
 		v.add(GuardCode07, SeverityError, "routing.normalization.latency_ref_ttft_ms",
 			fmt.Sprintf("latency_ref_ttft_ms must be finite and >= 0, got %v", n.LatencyRefTTFTMs),
@@ -1667,6 +1818,30 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 						"Ensure effective queue_soft_cap < queue_hard_cap on this slice")
 				}
 			}
+			if sl.PrefillTokensSoftCap < 0 || sl.MaxPrefillTokensInFlight < 0 {
+				v.add(GuardCode07, SeverityError, slScope+".prefill_caps",
+					fmt.Sprintf("slice prefill token caps must be >= 0 (soft=%d max=%d)", sl.PrefillTokensSoftCap, sl.MaxPrefillTokensInFlight),
+					"Set non-negative prefill_tokens_soft_cap and max_prefill_tokens_in_flight")
+			} else {
+				effPfSoft := sl.PrefillTokensSoftCap
+				if effPfSoft == 0 {
+					effPfSoft = n.PrefillTokensSoftCap
+				}
+				effPfHard := sl.MaxPrefillTokensInFlight
+				if effPfHard == 0 {
+					effPfHard = n.MaxPrefillTokensInFlight
+				}
+				if effPfSoft > 0 && effPfHard > 0 && effPfSoft > effPfHard {
+					v.add(GuardCode07, SeverityError, slScope+".prefill_caps",
+						fmt.Sprintf("effective slice prefill token caps invalid (soft=%d max=%d): require soft <= max", effPfSoft, effPfHard),
+						"Ensure effective prefill_tokens_soft_cap <= max_prefill_tokens_in_flight on this slice")
+				}
+			}
+			if isInvalidFloat(sl.HostRAMOffloadGiB) || sl.HostRAMOffloadGiB < 0 {
+				v.add(GuardCode07, SeverityError, slScope+".host_ram_offload_gib",
+					fmt.Sprintf("host_ram_offload_gib must be finite and >= 0, got %v", sl.HostRAMOffloadGiB),
+					"Set a non-negative finite binary GiB host_ram_offload_gib")
+			}
 		}
 	}
 	if cb.EjectScope != "slice" && cb.EjectScope != "gpu" && cb.EjectScope != "node" {
@@ -1703,6 +1878,22 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 			}
 		}
 	}
+}
+
+func (v *validatorCtx) validatePriorityLaneBudget(scope string, b *PriorityLaneBudget) {
+	if b == nil {
+		return
+	}
+	checkRatio := func(field string, val float64) {
+		if isInvalidFloat(val) || val < 0 || val > 1.0 {
+			v.add(GuardCode07, SeverityError, scope+"."+field,
+				fmt.Sprintf("%s must be within (0, 1] when specified (or 0 to use lane default), got %v", field, val),
+				"Set priority lane cap ratios in (0, 1]")
+		}
+	}
+	checkRatio("kv_cap_ratio", b.KVCapRatio)
+	checkRatio("queue_cap_ratio", b.QueueCapRatio)
+	checkRatio("prefill_cap_ratio", b.PrefillCapRatio)
 }
 
 func (v *validatorCtx) validateScoreWeights(scope string, w ScoreWeights, allowStickyOverload bool) {
@@ -1896,6 +2087,9 @@ func (v *validatorCtx) checkGuard09URLAndSecretHygiene() {
 			scope := "slice:" + sl.SliceID
 			if sl.APIKeyEnv != "" {
 				v.validateEnvVarName(scope+".api_key_env", sl.APIKeyEnv)
+			}
+			if sl.SleepMode != nil && sl.SleepMode.AdminKeyEnv != "" {
+				v.validateEnvVarName(scope+".sleep_mode.admin_key_env", sl.SleepMode.AdminKeyEnv)
 			}
 			u, err := url.Parse(strings.TrimSpace(sl.Endpoint))
 			if err != nil {

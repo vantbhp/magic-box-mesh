@@ -68,6 +68,7 @@ type sliceBreaker struct {
 	sliceID                   string
 	state                     State
 	degraded                  bool
+	sleeping                  bool
 	ewmaTTFTMs                float64
 	baselineTTFTMs            float64
 	slowBurnSamples           int
@@ -729,17 +730,18 @@ func (m *FSMManager) ObserveTelemetry(sliceID string, sample TelemetrySample) {
 		if sample.ScrapeSeq > 0 {
 			s.lastTelemetrySeq = sample.ScrapeSeq
 		}
-		now := sample.ObservedAt
-		if now.IsZero() {
-			now = m.now()
+		now := m.now()
+		if sample.ObservedAt.IsZero() {
 			sample.ObservedAt = now
 		}
 		s.lastTelemetry = sample
 		s.hasTelemetry = true
 
-		trips = m.applyScrapeHealthLocked(s, now, sample.ScrapeOK, sample.ActiveInFlight)
-		if len(trips) > 0 {
-			onTripFn = m.onTrip
+		if !s.sleeping {
+			trips = m.applyScrapeHealthLocked(s, now, sample.ScrapeOK, sample.ActiveInFlight)
+			if len(trips) > 0 {
+				onTripFn = m.onTrip
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -764,7 +766,7 @@ func (m *FSMManager) NotifyScrapeHealth(sliceID string, healthy bool) {
 	)
 
 	m.mu.Lock()
-	if s, ok := m.slices[sliceID]; ok {
+	if s, ok := m.slices[sliceID]; ok && !s.sleeping {
 		now := m.now()
 		trips = m.applyScrapeHealthLocked(s, now, healthy, 0)
 		if len(trips) > 0 {
@@ -817,6 +819,18 @@ func (m *FSMManager) applyScrapeHealthLocked(
 		}
 	}
 	return nil
+}
+
+// SetSliceSleeping suppresses scrape-failure and scrape-stall false trips while a
+// slice is intentionally parked in SLEEPING_L1, SLEEPING_L2, or COLD residency state.
+func (m *FSMManager) SetSliceSleeping(sliceID string, sleeping bool) {
+	m.mu.Lock()
+	if s, ok := m.slices[sliceID]; ok {
+		s.sleeping = sleeping
+		s.consecutiveFailedScrapes = 0
+		s.consecutiveHealthyScrapes = 0
+	}
+	m.mu.Unlock()
 }
 
 // LastTelemetry returns the most recent telemetry sample observed for sliceID.
@@ -1095,6 +1109,7 @@ func (m *FSMManager) snapshotSliceLocked(s *sliceBreaker, now time.Time) SliceBr
 		SliceID:            s.sliceID,
 		State:              s.state,
 		Degraded:           s.degraded,
+		Sleeping:           s.sleeping,
 		EWMATTFTMs:         s.ewmaTTFTMs,
 		BaselineTTFTMs:     s.baselineTTFTMs,
 		SlowBurnSamples:    s.slowBurnSamples,
@@ -1205,7 +1220,7 @@ func (m *FSMManager) claimActiveProbes() []claimedProbe {
 
 	for sliceID, target := range m.probeTargets {
 		s, ok := m.slices[sliceID]
-		if !ok {
+		if !ok || s.sleeping {
 			continue
 		}
 		s.pruneExpiredLeases(now)

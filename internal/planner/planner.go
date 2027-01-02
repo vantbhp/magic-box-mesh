@@ -51,7 +51,9 @@ func Plan(cfg *MeshConfig) (*PlanReport, error) {
 		poolByID[p.PoolID] = p
 		for _, sl := range p.Slices {
 			totalSlices++
-			nodeAllocHBM[sl.NodeID] += sl.HBMBudgetGiB
+			if sl.ResidencyPolicy != ResidencyWarmStandbyL1 && sl.ResidencyPolicy != ResidencyColdStandbyL2 {
+				nodeAllocHBM[sl.NodeID] += sl.HBMBudgetGiB
+			}
 			nodeSliceCount[sl.NodeID]++
 		}
 	}

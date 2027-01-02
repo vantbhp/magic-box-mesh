@@ -207,6 +207,13 @@ func (idx *ShardedPrefixIndex) BumpSliceGeneration(sliceID string) {
 // and logical modelID, stopping early at blockBytes * maxBlocks, and returns chained
 // 128-bit SHA-256 BlockHashes.
 func (idx *ShardedPrefixIndex) ExtractKeys(endpointKind, modelID string, reqBody []byte) []BlockHash {
+	return idx.ExtractKeysWithNamespace("", endpointKind, modelID, reqBody)
+}
+
+// ExtractKeysWithNamespace canonicalizes reqBody and folds non-empty tenantNS cleanly into
+// the initial SHA-256 chain state so identical prompts from distinct tenants produce
+// completely disjoint BlockHash chains.
+func (idx *ShardedPrefixIndex) ExtractKeysWithNamespace(tenantNS, endpointKind, modelID string, reqBody []byte) []BlockHash {
 	if len(reqBody) == 0 {
 		return nil
 	}
@@ -242,6 +249,16 @@ func (idx *ShardedPrefixIndex) ExtractKeys(endpointKind, modelID string, reqBody
 	prev := idx.seed
 	h := sha256.New()
 	var sum [sha256.Size]byte
+
+	if ns := strings.TrimSpace(tenantNS); ns != "" {
+		h.Reset()
+		_, _ = h.Write(prev[:])
+		_, _ = h.Write([]byte("tenant-ns\x00"))
+		_, _ = h.Write([]byte(ns))
+		_, _ = h.Write([]byte{0})
+		h.Sum(sum[:0])
+		copy(prev[:], sum[:16])
+	}
 
 	for i, ch := range chunks {
 		h.Reset()
