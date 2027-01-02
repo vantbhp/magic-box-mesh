@@ -14,7 +14,7 @@
 
 ## `v0.1.2-gate2` Live Silicon Proof (`2x NVIDIA H100 NVL`, `9/9 PASS`)
 
-Measured end-to-end on bare-metal `2x NVIDIA H100 NVL` (`187.16 GiB` total HBM, Hopper `sm_90`, `1.0 TiB` Host RAM, `MPS = OFF`) with unmodified `v0.1.2-gate2` release binaries against the `v0.1.1-gate1` baseline. Full raw telemetry and methodology: [`chaos_test_report_v012.md`](benchmarks/h100nvl_chaos/chaos_test_report_v012.md) (`v0.1.2-gate2` A/B chaos proof) and [`chaos_test_report.md`](benchmarks/h100nvl_chaos/chaos_test_report.md) (`v0.1.1-gate1` baseline & `9/9` Tier-2 quality suites).
+Measured end-to-end on bare-metal `2x NVIDIA H100 NVL` (`187.16 GiB` total HBM, Hopper `sm_90`, `1.0 TiB` Host RAM, `MPS = OFF`) with unmodified `v0.1.2-gate2` release binaries against the `v0.1.1-gate1` baseline. Full technical deep-dive with charts: **[Serving 3 Models (~160B) on 2x H100 NVL Without Kubernetes](benchmarks/h100nvl_chaos/article_h100nvl_colocated_chaos.md)**; raw telemetry and methodology: [`chaos_test_report_v012.md`](benchmarks/h100nvl_chaos/chaos_test_report_v012.md) (`v0.1.2-gate2` A/B chaos proof) and [`chaos_test_report.md`](benchmarks/h100nvl_chaos/chaos_test_report.md) (`v0.1.1-gate1` baseline & `9/9` Tier-2 quality suites).
 
 | Dimension | `v0.1.1-gate1` (Before) | `v0.1.2-gate2` (Live Silicon Proof) |
 | :--- | :--- | :--- |
