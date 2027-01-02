@@ -46,6 +46,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runServe(ctx, subArgs, stdout, stderr, nil)
 	case "top":
 		return runTop(ctx, subArgs, os.Stdin, stdout, stderr)
+	case "recovery":
+		return runRecovery(ctx, subArgs, stdout, stderr)
 	case "healthcheck":
 		return runHealthcheck(ctx, subArgs, stdout, stderr)
 	default:
@@ -143,6 +145,7 @@ Commands:
   doctor       Run MESH-DOC-01..08 pre-flight host, network, and slice diagnostics
   serve        Start isolated Data Plane and Admin Plane L7 inference servers
   top          Live zero-dependency TUI monitor and operator console over Admin API
+  recovery     Air-gapped Golden Vault snapshot, verify, and zero-downtime rollback
   healthcheck  Run zero-redirect HTTP 200 liveness probe (distroless container safe)
   version      Print build version, commit, and build timestamp
 

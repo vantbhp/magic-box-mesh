@@ -15,6 +15,7 @@ import (
 	"github.com/vantbhp/magic-box-mesh/internal/breaker"
 	"github.com/vantbhp/magic-box-mesh/internal/canary"
 	"github.com/vantbhp/magic-box-mesh/internal/planner"
+	"github.com/vantbhp/magic-box-mesh/internal/recovery"
 	"github.com/vantbhp/magic-box-mesh/internal/telemetry"
 )
 
@@ -45,6 +46,7 @@ const (
 	HeaderTenantNamespace = "X-MagicBox-Tenant-Namespace"
 	HeaderStrictModel     = "X-MagicBox-Strict-Model"
 	HeaderFallbackModel   = "X-MagicBox-Fallback-Model"
+	HeaderRecoveryRole    = "X-MagicBox-Recovery-Role"
 )
 
 // Sentinel errors returned by router construction and SSE stream parsing.
@@ -140,6 +142,7 @@ type Dependencies struct {
 	Metrics            telemetry.MetricsStore
 	Breakers           breaker.BreakerController
 	Canaries           canary.CanaryController
+	Recovery           *recovery.TierManager       // Optional: defaults to recovery.NewTierManager
 	Prefix             PrefixIndex                 // Optional: defaults to NewShardedPrefixIndex
 	Transport          *http.Transport             // Optional: defaults to tuned streaming Transport (DisableCompression: true)
 	Clock              func() time.Time            // Optional: defaults to time.Now

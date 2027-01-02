@@ -22,10 +22,12 @@ const (
 type Vendor string
 
 const (
-	VendorNVIDIA    Vendor = "nvidia"
-	VendorAMD       Vendor = "amd"
-	VendorAWSNeuron Vendor = "aws_neuron"
-	VendorGoogleTPU Vendor = "google_tpu"
+	VendorNVIDIA       Vendor = "nvidia"
+	VendorAMD          Vendor = "amd"
+	VendorAWSNeuron    Vendor = "aws_neuron"
+	VendorGoogleTPU    Vendor = "google_tpu"
+	VendorAppleSilicon Vendor = "apple_silicon"
+	VendorEdgeGeneric  Vendor = "edge_generic"
 )
 
 // HypervisorKind identifies the sibling bare-metal accelerator hypervisor controlling a node.
@@ -36,6 +38,7 @@ const (
 	HypervisorROCm HypervisorKind = "rocm-magic-box"
 	HypervisorNKI  HypervisorKind = "nki-magic-box"
 	HypervisorTPU  HypervisorKind = "tpu-magic-box"
+	HypervisorEdge HypervisorKind = "edge-magic-box"
 )
 
 // NetworkMode selects the mesh overlay / bind topology.
@@ -71,14 +74,18 @@ const (
 type QuantFormat string
 
 const (
-	QuantNVFP4   QuantFormat = "nvfp4"
-	QuantMXFP4   QuantFormat = "mxfp4"
-	QuantMXFP8   QuantFormat = "mxfp8"
-	QuantFP8E4M3 QuantFormat = "fp8_e4m3"
-	QuantFP8FNUZ QuantFormat = "fp8_fnuz"
-	QuantFP8OCP  QuantFormat = "fp8_ocp"
-	QuantAWQINT4 QuantFormat = "awq_int4"
-	QuantBF16    QuantFormat = "bf16"
+	QuantNVFP4    QuantFormat = "nvfp4"
+	QuantMXFP4    QuantFormat = "mxfp4"
+	QuantMXFP8    QuantFormat = "mxfp8"
+	QuantFP8E4M3  QuantFormat = "fp8_e4m3"
+	QuantFP8FNUZ  QuantFormat = "fp8_fnuz"
+	QuantFP8OCP   QuantFormat = "fp8_ocp"
+	QuantAWQINT4  QuantFormat = "awq_int4"
+	QuantBF16     QuantFormat = "bf16"
+	QuantFP16     QuantFormat = "fp16"
+	QuantGGUFQ4KM QuantFormat = "gguf_q4_k_m"
+	QuantGGUFQ80  QuantFormat = "gguf_q8_0"
+	QuantMLX4Bit  QuantFormat = "mlx_4bit"
 )
 
 // PatchMode maps directly to sibling hypervisor USE_PATCH=0 (vanilla) vs USE_PATCH=1 (surgical).
@@ -97,8 +104,18 @@ const (
 	AdapterVLLM        TelemetryAdapter = "vllm_prometheus"
 	AdapterVLLMNeuron  TelemetryAdapter = "vllm_neuron_prometheus"
 	AdapterNKIGateway  TelemetryAdapter = "nki_gateway_prometheus"
+	AdapterLlamaCpp    TelemetryAdapter = "llamacpp_prometheus"
 	AdapterGeneric     TelemetryAdapter = "generic_prometheus"
 	AdapterPassiveOnly TelemetryAdapter = "passive_only"
+)
+
+// RecoveryRole classifies a pool's live recovery failover tier.
+type RecoveryRole string
+
+const (
+	RecoveryRolePrimary        RecoveryRole = "primary"
+	RecoveryRoleStandbyDR      RecoveryRole = "standby_dr"
+	RecoveryRoleEdgeAutonomous RecoveryRole = "edge_autonomous"
 )
 
 // ResidencyPolicy declares the planned GPU/host-RAM residency state for a slice.
@@ -324,6 +341,7 @@ type RoutingConfig struct {
 	TrustInternalRoutingHeaders     bool                     `yaml:"trust_internal_routing_headers,omitempty" json:"trust_internal_routing_headers,omitempty"`
 	AllowCrossVendorL7Fallback      *bool                    `yaml:"allow_cross_vendor_l7_fallback,omitempty" json:"allow_cross_vendor_l7_fallback,omitempty"`
 	AllowModelFallback              bool                     `yaml:"allow_model_fallback,omitempty" json:"allow_model_fallback,omitempty"`
+	RecoveryFailbackHoldSec         int                      `yaml:"recovery_failback_hold_sec,omitempty" json:"recovery_failback_hold_sec,omitempty"`
 	PriorityLanes                   *PriorityLanesConfig     `yaml:"priority_lanes,omitempty" json:"priority_lanes,omitempty"`
 	MaxRequestBodyBytes             int64                    `yaml:"max_request_body_bytes,omitempty" json:"max_request_body_bytes,omitempty"`
 	MaxPreFirstByteRetries          *int                     `yaml:"max_pre_first_byte_retries,omitempty" json:"max_pre_first_byte_retries,omitempty"`
@@ -541,6 +559,7 @@ type PoolConfig struct {
 	WeightDType        QuantFormat   `yaml:"weight_dtype" json:"weight_dtype"`
 	RequireNativeQuant bool          `yaml:"require_native_quant" json:"require_native_quant"`
 	Engine             string        `yaml:"engine" json:"engine"`
+	RecoveryRole       RecoveryRole  `yaml:"recovery_role,omitempty" json:"recovery_role,omitempty"`
 	PatchMode          PatchMode     `yaml:"patch_mode" json:"patch_mode"`
 	PatchEnvVar        string        `yaml:"patch_env_var,omitempty" json:"patch_env_var,omitempty"`
 	CostTier           CostTier      `yaml:"cost_tier" json:"cost_tier"`
@@ -591,6 +610,7 @@ type HardwareProfile struct {
 	NativeNVFP4            bool
 	NativeMXFP4            bool
 	NativeMXFP8            bool
+	NoBF16                 bool
 	SupportedSliceKinds    []string
 	SupportedMemModes      []string
 	SupportedInterconnects []string

@@ -20,6 +20,7 @@ import (
 	"github.com/vantbhp/magic-box-mesh/internal/breaker"
 	"github.com/vantbhp/magic-box-mesh/internal/canary"
 	"github.com/vantbhp/magic-box-mesh/internal/planner"
+	"github.com/vantbhp/magic-box-mesh/internal/recovery"
 	"github.com/vantbhp/magic-box-mesh/internal/telemetry"
 )
 
@@ -48,19 +49,33 @@ type adminSliceWakeRequest struct {
 	Reason string `json:"reason"`
 }
 
+type adminRecoveryFailoverRequest struct {
+	ModelID    string               `json:"model_id"`
+	TargetRole planner.RecoveryRole `json:"target_role"`
+	Reason     string               `json:"reason"`
+}
+
+type adminRecoveryFailbackRequest struct {
+	ModelID string `json:"model_id"`
+	Reason  string `json:"reason"`
+}
+
 type adminStateResponse struct {
-	MeshName          string                                    `json:"mesh_name"`
-	ClusterID         string                                    `json:"cluster_id"`
-	OperationalState  OperationalState                          `json:"operational_state"`
-	Draining          bool                                      `json:"draining"`
-	ReloadCount       int64                                     `json:"reload_count"`
-	Stats             ProxyStats                                `json:"stats"`
-	PrefixCacheBlocks int                                       `json:"prefix_cache_blocks"`
-	Slices            map[string]telemetry.SliceMetricsSnapshot `json:"slices"`
-	Breakers          map[string]breaker.SliceBreakerStatus     `json:"breakers"`
-	Canaries          map[string]canary.ExperimentStatus        `json:"canaries"`
-	Residency         map[string]ResidencySliceStatus           `json:"residency"`
-	TimestampUTC      string                                    `json:"timestamp_utc"`
+	MeshName           string                                    `json:"mesh_name"`
+	ClusterID          string                                    `json:"cluster_id"`
+	MeshConfigSHA256   string                                    `json:"mesh_config_sha256"`
+	ExposeDebugHeaders bool                                      `json:"expose_debug_headers"`
+	OperationalState   OperationalState                          `json:"operational_state"`
+	Draining           bool                                      `json:"draining"`
+	ReloadCount        int64                                     `json:"reload_count"`
+	Stats              ProxyStats                                `json:"stats"`
+	PrefixCacheBlocks  int                                       `json:"prefix_cache_blocks"`
+	Slices             map[string]telemetry.SliceMetricsSnapshot `json:"slices"`
+	Breakers           map[string]breaker.SliceBreakerStatus     `json:"breakers"`
+	Canaries           map[string]canary.ExperimentStatus        `json:"canaries"`
+	Residency          map[string]ResidencySliceStatus           `json:"residency"`
+	Recovery           *recovery.RecoveryStatusSnapshot          `json:"recovery,omitempty"`
+	TimestampUTC       string                                    `json:"timestamp_utc"`
 }
 
 func (rt *meshRouter) buildAdminMux() *http.ServeMux {
@@ -89,6 +104,12 @@ func (rt *meshRouter) buildAdminMux() *http.ServeMux {
 	mux.HandleFunc("POST /admin/v1/slice/{id}/drain", rt.requireAdminAuth(rt.handleAdminSliceDrain))
 	mux.HandleFunc("POST /admin/v1/slice/{id}/sleep", rt.requireAdminAuth(rt.handleAdminSliceSleep))
 	mux.HandleFunc("POST /admin/v1/slice/{id}/wake", rt.requireAdminAuth(rt.handleAdminSliceWake))
+
+	// Live Recovery (tiered failover, failback, and Golden Vault rollback) endpoints.
+	mux.HandleFunc("GET /admin/v1/recovery/status", rt.requireAdminAuth(rt.handleAdminRecoveryStatus))
+	mux.HandleFunc("POST /admin/v1/recovery/failover", rt.requireAdminAuth(rt.handleAdminRecoveryFailover))
+	mux.HandleFunc("POST /admin/v1/recovery/failback", rt.requireAdminAuth(rt.handleAdminRecoveryFailback))
+	mux.HandleFunc("POST /admin/v1/recovery/rollback", rt.requireAdminAuth(rt.handleAdminRecoveryRollback))
 
 	return mux
 }
@@ -277,19 +298,28 @@ func (rt *meshRouter) handleAdminState(w http.ResponseWriter, _ *http.Request) {
 		prefixBlocks = rt.prefix.Size()
 	}
 
+	var recoverySnap *recovery.RecoveryStatusSnapshot
+	if rt.recovery != nil {
+		rs := rt.recovery.StatusSnapshot(snap.meshConfigSHA256)
+		recoverySnap = &rs
+	}
+
 	resp := adminStateResponse{
-		MeshName:          snap.cfg.Metadata.Name,
-		ClusterID:         snap.cfg.Metadata.ClusterID,
-		OperationalState:  rt.operationalStateWithSnap(snap),
-		Draining:          rt.IsDraining(),
-		ReloadCount:       rt.reloadCount.Load(),
-		Stats:             rt.Stats(),
-		PrefixCacheBlocks: prefixBlocks,
-		Slices:            slicesSnap,
-		Breakers:          breakersSnap,
-		Canaries:          canariesSnap,
-		Residency:         residencySnap,
-		TimestampUTC:      rt.clock().UTC().Format(time.RFC3339),
+		MeshName:           snap.cfg.Metadata.Name,
+		ClusterID:          snap.cfg.Metadata.ClusterID,
+		MeshConfigSHA256:   snap.meshConfigSHA256,
+		ExposeDebugHeaders: snap.exposeDebugHeaders(),
+		OperationalState:   rt.operationalStateWithSnap(snap),
+		Draining:           rt.IsDraining(),
+		ReloadCount:        rt.reloadCount.Load(),
+		Stats:              rt.Stats(),
+		PrefixCacheBlocks:  prefixBlocks,
+		Slices:             slicesSnap,
+		Breakers:           breakersSnap,
+		Canaries:           canariesSnap,
+		Residency:          residencySnap,
+		Recovery:           recoverySnap,
+		TimestampUTC:       rt.clock().UTC().Format(time.RFC3339),
 	}
 	writeJSONResponse(w, http.StatusOK, resp)
 }
@@ -340,11 +370,12 @@ func (rt *meshRouter) handleAdminReload(w http.ResponseWriter, r *http.Request) 
 
 	curSnap := rt.snap.Load()
 	writeJSONResponse(w, http.StatusOK, map[string]any{
-		"status":       "reloaded",
-		"reload_count": rt.reloadCount.Load(),
-		"mesh_name":    curSnap.cfg.Metadata.Name,
-		"cluster_id":   curSnap.cfg.Metadata.ClusterID,
-		"slices":       len(curSnap.allSliceIDs),
+		"status":             "reloaded",
+		"reload_count":       rt.reloadCount.Load(),
+		"mesh_name":          curSnap.cfg.Metadata.Name,
+		"cluster_id":         curSnap.cfg.Metadata.ClusterID,
+		"mesh_config_sha256": curSnap.meshConfigSHA256,
+		"slices":             len(curSnap.allSliceIDs),
 	})
 }
 
@@ -565,6 +596,42 @@ func (rt *meshRouter) handleAdminMetrics(w http.ResponseWriter, _ *http.Request)
 					}
 					fmt.Fprintf(&b, "magic_box_mesh_canary_state{experiment_id=\"%s\",state=\"%s\"} %d\n",
 						esc, escapePromLabel(string(cs)), val)
+				}
+			}
+		}
+	}
+
+	if rt.recovery != nil {
+		recMetrics := rt.recovery.MetricsSnapshot()
+		b.WriteString("# HELP magic_box_mesh_recovery_rollbacks_total Total verified Golden Vault rollbacks applied.\n")
+		b.WriteString("# TYPE magic_box_mesh_recovery_rollbacks_total counter\n")
+		fmt.Fprintf(&b, "magic_box_mesh_recovery_rollbacks_total %d\n", recMetrics.RollbackCount)
+
+		if len(recMetrics.Failovers) > 0 {
+			b.WriteString("# HELP magic_box_mesh_recovery_failovers_total Total live recovery tier failover and failback transitions.\n")
+			b.WriteString("# TYPE magic_box_mesh_recovery_failovers_total counter\n")
+			for _, sample := range recMetrics.Failovers {
+				fmt.Fprintf(&b, "magic_box_mesh_recovery_failovers_total{model=\"%s\",from_role=\"%s\",to_role=\"%s\"} %d\n",
+					escapePromLabel(sample.ModelID),
+					escapePromLabel(string(sample.FromRole)),
+					escapePromLabel(string(sample.ToRole)),
+					sample.Count,
+				)
+			}
+		}
+
+		if len(recMetrics.ActiveTiers) > 0 {
+			b.WriteString("# HELP magic_box_mesh_recovery_active_tier Active live recovery tier indicator per model.\n")
+			b.WriteString("# TYPE magic_box_mesh_recovery_active_tier gauge\n")
+			for _, mt := range recMetrics.ActiveTiers {
+				escModel := escapePromLabel(mt.ModelID)
+				for _, role := range recovery.RecoveryTierOrder {
+					val := 0
+					if mt.ActiveTier == role {
+						val = 1
+					}
+					fmt.Fprintf(&b, "magic_box_mesh_recovery_active_tier{model=\"%s\",role=\"%s\"} %d\n",
+						escModel, escapePromLabel(string(role)), val)
 				}
 			}
 		}
@@ -944,6 +1011,168 @@ func (rt *meshRouter) handleAdminSliceWake(w http.ResponseWriter, r *http.Reques
 		"ready":    true,
 		"state":    st.State,
 		"reason":   reason,
+	})
+}
+
+func (rt *meshRouter) handleAdminRecoveryStatus(w http.ResponseWriter, _ *http.Request) {
+	if rt.recovery == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+			"recovery_unavailable", "live recovery manager is not configured")
+		return
+	}
+	snap := rt.snap.Load()
+	meshSHA := ""
+	if snap != nil {
+		meshSHA = snap.meshConfigSHA256
+	}
+	writeJSONResponse(w, http.StatusOK, rt.recovery.StatusSnapshot(meshSHA))
+}
+
+func (rt *meshRouter) handleAdminRecoveryFailover(w http.ResponseWriter, r *http.Request) {
+	if rt.recovery == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+			"recovery_unavailable", "live recovery manager is not configured")
+		return
+	}
+	var payload adminRecoveryFailoverRequest
+	if err := readOptionalJSONBody(w, r, &payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+	modelID := strings.TrimSpace(payload.ModelID)
+	if modelID == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "missing_model_id",
+			"request JSON must specify a non-empty model_id")
+		return
+	}
+	if !recovery.IsValidRecoveryRole(payload.TargetRole) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_recovery_role",
+			fmt.Sprintf("invalid target_role %q (expected primary, standby_dr, or edge_autonomous)", payload.TargetRole))
+		return
+	}
+
+	if err := rt.recovery.ForceFailover(modelID, payload.TargetRole, payload.Reason); err != nil {
+		switch {
+		case errors.Is(err, recovery.ErrUnknownModel):
+			writeJSONError(w, http.StatusNotFound, "not_found", "unknown_model", err.Error())
+		case errors.Is(err, recovery.ErrInvalidRecoveryRole):
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_recovery_role", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "internal_error", "recovery_error", err.Error())
+		}
+		return
+	}
+
+	st, _ := rt.recovery.ModelStatus(modelID)
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"action":   "failover",
+		"model_id": modelID,
+		"status":   st,
+	})
+}
+
+func (rt *meshRouter) handleAdminRecoveryFailback(w http.ResponseWriter, r *http.Request) {
+	if rt.recovery == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+			"recovery_unavailable", "live recovery manager is not configured")
+		return
+	}
+	var payload adminRecoveryFailbackRequest
+	if err := readOptionalJSONBody(w, r, &payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error())
+		return
+	}
+	modelID := strings.TrimSpace(payload.ModelID)
+	if modelID == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "missing_model_id",
+			"request JSON must specify a non-empty model_id")
+		return
+	}
+
+	if err := rt.recovery.ForceFailback(modelID, payload.Reason); err != nil {
+		if errors.Is(err, recovery.ErrUnknownModel) {
+			writeJSONError(w, http.StatusNotFound, "not_found", "unknown_model", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "internal_error", "recovery_error", err.Error())
+		return
+	}
+
+	st, _ := rt.recovery.ModelStatus(modelID)
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"action":   "failback",
+		"model_id": modelID,
+		"status":   st,
+	})
+}
+
+func (rt *meshRouter) handleAdminRecoveryRollback(w http.ResponseWriter, r *http.Request) {
+	if rt.recovery == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable",
+			"recovery_unavailable", "live recovery manager is not configured")
+		return
+	}
+	if r.Body == nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "empty_vault_body",
+			"rollback request body must contain a GoldenVault JSON payload")
+		return
+	}
+	limited := http.MaxBytesReader(w, r.Body, recovery.MaxVaultFileBytes)
+	body, readErr := io.ReadAll(limited)
+	if readErr != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(readErr, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error",
+				"vault_too_large", "golden vault payload exceeds maximum allowed size")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error",
+			"invalid_vault_body", fmt.Sprintf("failed to read vault payload: %v", readErr))
+		return
+	}
+
+	vault, parseErr := recovery.ParseGoldenVault(body)
+	if parseErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_vault_json", parseErr.Error())
+		return
+	}
+
+	goldenCfg, _, decodeErr := recovery.DecodeAndValidateMesh(vault)
+	if decodeErr != nil {
+		switch {
+		case errors.Is(decodeErr, recovery.ErrVaultTampered):
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "vault_tampered", decodeErr.Error())
+		case errors.Is(decodeErr, recovery.ErrInvalidMeshConfig):
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_request_error", "invalid_mesh_config", decodeErr.Error())
+		default:
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "vault_verification_failed", decodeErr.Error())
+		}
+		return
+	}
+
+	if err := rt.Reload(goldenCfg); err != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_request_error", "rollback_reload_failed", err.Error())
+		return
+	}
+
+	reason := strings.TrimSpace(r.Header.Get("X-MagicBox-Rollback-Reason"))
+	if reason == "" {
+		reason = "admin golden vault rollback"
+	}
+	curSnap := rt.snap.Load()
+	rt.recovery.RecordRollback(vault.VaultSHA256, curSnap.meshConfigSHA256, reason)
+	recStatus := rt.recovery.StatusSnapshot(curSnap.meshConfigSHA256)
+
+	writeJSONResponse(w, http.StatusOK, map[string]any{
+		"status":             "rolled_back",
+		"mesh_name":          curSnap.cfg.Metadata.Name,
+		"cluster_id":         curSnap.cfg.Metadata.ClusterID,
+		"vault_sha256":       vault.VaultSHA256,
+		"mesh_config_sha256": curSnap.meshConfigSHA256,
+		"reload_count":       rt.reloadCount.Load(),
+		"rollback_count":     recStatus.RollbackCount,
+		"slices":             len(curSnap.allSliceIDs),
+		"reason":             reason,
 	})
 }
 

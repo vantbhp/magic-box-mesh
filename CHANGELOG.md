@@ -2,6 +2,15 @@
 
 All notable changes to **`magic-box-mesh`** are documented in this file.
 
+## [v0.1.4-gate1] - 2027-01-02
+
+### Added
+- **Air-Gapped Golden Vault (`internal/recovery/vault.go`):** Added `GoldenVault` (`magic-box-vault/v1`) with deterministic canonical `ComputeVaultSHA256`, fail-closed `CreateGoldenVault`, structured tamper and drift detection in `VerifyGoldenVault`, and integrity-gated `DecodeAndValidateMesh`.
+- **Tiered Autonomous Failover & Anti-Flap Failback (`internal/recovery/failover.go`, `internal/router/proxy.go`):** Added thread-safe `TierManager` enforcing strict `primary -> standby_dr -> edge_autonomous` failover with configurable anti-flap hold timers (`routing.recovery_failback_hold_sec`, default `30s`), timer reset on primary flicker, manual DR drill overrides (`ForceFailover` / `ForceFailback`), and seamless mid-request failover on pre-commit retries.
+- **Live Recovery Admin API & Prometheus Metrics (`internal/router/admin.go`):** Exposed `mesh_config_sha256` and `expose_debug_headers` in `GET /admin/v1/state`; added `requireAdminAuth`-guarded `GET /admin/v1/recovery/status`, `POST /admin/v1/recovery/failover`, `POST /admin/v1/recovery/failback`, and fail-closed zero-downtime `POST /admin/v1/recovery/rollback`; exported `magic_box_mesh_recovery_failovers_total`, `magic_box_mesh_recovery_rollbacks_total`, and `magic_box_mesh_recovery_active_tier`.
+- **Recovery CLI (`cmd/magic-box-mesh/cmd_recovery.go`):** Added `magic-box-mesh recovery snapshot`, `verify`, and `rollback` subcommands with local fail-closed vault verification and env-only `--admin-key-env` authentication.
+- **Edge Silicon, RTX PRO 6000 Blackwell & `llama.cpp` Telemetry Support (`internal/planner`, `internal/telemetry`):** Added `RTX_PRO_6000_BLACKWELL` (with `1g.24gb`/`2g.48gb`/`4g.96gb` MIG profiles), `APPLE_M4_16G`, `APPLE_SILICON_UNIFIED`, `NVIDIA_T4_16G` (fail-closed Turing quantization guard rejecting `bf16`/`fp8_*`/`nvfp4`), `NVIDIA_L4_24G`, `RTX_4090_24G`, `RTX_5090_32G`, `AMD_STRIX_HALO_128G`, `EDGE_CPU_RAM`, `recovery_role`, `gguf_q4_k_m`/`gguf_q8_0`/`mlx_4bit`, and `llamacpp_prometheus` stream parsing.
+
 ## [v0.1.3-gate1] - 2027-01-02
 
 ### Added

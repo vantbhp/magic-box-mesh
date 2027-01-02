@@ -18,6 +18,7 @@ import (
 	"github.com/vantbhp/magic-box-mesh/internal/breaker"
 	"github.com/vantbhp/magic-box-mesh/internal/canary"
 	"github.com/vantbhp/magic-box-mesh/internal/planner"
+	"github.com/vantbhp/magic-box-mesh/internal/recovery"
 	"github.com/vantbhp/magic-box-mesh/internal/telemetry"
 )
 
@@ -52,17 +53,18 @@ type proxyStatsCounters struct {
 // pre-built routing lookup tables. Hot-reload swaps the atomic.Pointer atomically
 // so in-flight SSE streams finish on their original snapshot with zero races.
 type routingSnapshot struct {
-	cfg             *planner.MeshConfig
-	nodesByID       map[string]planner.NodeConfig
-	poolsByID       map[string]planner.PoolConfig
-	modelsByID      map[string]planner.ModelConfig
-	aliasToModel    map[string]string
-	modelCandidates map[string][]Candidate
-	poolCandidates  map[string][]Candidate
-	poolSliceIDs    map[string][]string
-	sliceAdapters   map[string]planner.TelemetryAdapter
-	allSliceIDs     []string
-	sortedModels    []planner.ModelConfig
+	cfg              *planner.MeshConfig
+	meshConfigSHA256 string
+	nodesByID        map[string]planner.NodeConfig
+	poolsByID        map[string]planner.PoolConfig
+	modelsByID       map[string]planner.ModelConfig
+	aliasToModel     map[string]string
+	modelCandidates  map[string][]Candidate
+	poolCandidates   map[string][]Candidate
+	poolSliceIDs     map[string][]string
+	sliceAdapters    map[string]planner.TelemetryAdapter
+	allSliceIDs      []string
+	sortedModels     []planner.ModelConfig
 }
 
 type breakerSyncer interface {
@@ -94,6 +96,7 @@ type meshRouter struct {
 	metrics            telemetry.MetricsStore
 	breakers           breaker.BreakerController
 	canaries           canary.CanaryController
+	recovery           *recovery.TierManager
 	residency          *ResidencyManager
 	onSliceSleepChange func(sliceID string, sleeping bool)
 	prefix             PrefixIndex
@@ -208,6 +211,10 @@ func NewRouter(deps Dependencies) (Router, error) {
 	}
 
 	initSnap := buildRoutingSnapshot(cfg)
+	recMgr := deps.Recovery
+	if recMgr == nil {
+		recMgr = recovery.NewTierManager(cfg, clock)
+	}
 	var fragCopy []string
 	if len(deps.NodeFragments) > 0 {
 		fragCopy = slices.Clone(deps.NodeFragments)
@@ -218,6 +225,7 @@ func NewRouter(deps Dependencies) (Router, error) {
 		metrics:            deps.Metrics,
 		breakers:           deps.Breakers,
 		canaries:           deps.Canaries,
+		recovery:           recMgr,
 		residency:          NewResidencyManager(cfg.Pools, clock),
 		onSliceSleepChange: deps.OnSliceSleepChange,
 		prefix:             prefixIdx,
@@ -263,15 +271,16 @@ func NewRouter(deps Dependencies) (Router, error) {
 
 func buildRoutingSnapshot(cfg *planner.MeshConfig) *routingSnapshot {
 	snap := &routingSnapshot{
-		cfg:             cfg,
-		nodesByID:       make(map[string]planner.NodeConfig, len(cfg.Nodes)),
-		poolsByID:       make(map[string]planner.PoolConfig, len(cfg.Pools)),
-		modelsByID:      make(map[string]planner.ModelConfig, len(cfg.Models)),
-		aliasToModel:    make(map[string]string),
-		modelCandidates: make(map[string][]Candidate, len(cfg.Models)),
-		poolCandidates:  make(map[string][]Candidate, len(cfg.Pools)),
-		poolSliceIDs:    make(map[string][]string, len(cfg.Pools)),
-		sliceAdapters:   make(map[string]planner.TelemetryAdapter),
+		cfg:              cfg,
+		meshConfigSHA256: recovery.ComputeMeshConfigSHA256(cfg),
+		nodesByID:        make(map[string]planner.NodeConfig, len(cfg.Nodes)),
+		poolsByID:        make(map[string]planner.PoolConfig, len(cfg.Pools)),
+		modelsByID:       make(map[string]planner.ModelConfig, len(cfg.Models)),
+		aliasToModel:     make(map[string]string),
+		modelCandidates:  make(map[string][]Candidate, len(cfg.Models)),
+		poolCandidates:   make(map[string][]Candidate, len(cfg.Pools)),
+		poolSliceIDs:     make(map[string][]string, len(cfg.Pools)),
+		sliceAdapters:    make(map[string]planner.TelemetryAdapter),
 	}
 
 	for _, n := range cfg.Nodes {
@@ -395,6 +404,9 @@ func (rt *meshRouter) Reload(newCfg *planner.MeshConfig) error {
 		for _, sid := range sleeping {
 			rt.notifySliceSleep(sid, true)
 		}
+	}
+	if rt.recovery != nil {
+		rt.recovery.SyncConfig(newCfg)
 	}
 
 	rt.snap.Store(newSnap)

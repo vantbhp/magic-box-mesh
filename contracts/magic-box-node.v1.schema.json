@@ -28,13 +28,24 @@
         ],
         "health_path": "/readyz",
         "metrics_path": "/metrics"
+      },
+      "llamacpp_prometheus": {
+        "required_cli_flags": ["--metrics"],
+        "required_metrics": [
+          "llamacpp:requests_processing",
+          "llamacpp:requests_deferred",
+          "llamacpp:kv_cache_usage_ratio"
+        ],
+        "health_path": "/health",
+        "metrics_path": "/metrics"
       }
     },
     "patch_kill_switch_env_by_hypervisor": {
       "cuda-magic-box": "CUDA_BOX_USE_PATCH",
       "rocm-magic-box": "ROCM_BOX_USE_PATCH",
       "nki-magic-box": "NKI_KERNEL_POLICY",
-      "tpu-magic-box": "TPU_BOX_USE_PATCH"
+      "tpu-magic-box": "TPU_BOX_USE_PATCH",
+      "edge-magic-box": "EDGE_BOX_USE_PATCH"
     }
   },
   "oneOf": [
@@ -44,15 +55,15 @@
   "$defs": {
     "Vendor": {
       "type": "string",
-      "enum": ["nvidia", "amd", "aws_neuron", "google_tpu"]
+      "enum": ["nvidia", "amd", "aws_neuron", "google_tpu", "apple_silicon", "edge_generic"]
     },
     "HypervisorKind": {
       "type": "string",
-      "enum": ["cuda-magic-box", "rocm-magic-box", "nki-magic-box", "tpu-magic-box"]
+      "enum": ["cuda-magic-box", "rocm-magic-box", "nki-magic-box", "tpu-magic-box", "edge-magic-box"]
     },
     "QuantFormat": {
       "type": "string",
-      "enum": ["nvfp4", "mxfp4", "mxfp8", "fp8_e4m3", "fp8_fnuz", "fp8_ocp", "awq_int4", "bf16"]
+      "enum": ["nvfp4", "mxfp4", "mxfp8", "fp8_e4m3", "fp8_fnuz", "fp8_ocp", "awq_int4", "bf16", "fp16", "gguf_q4_k_m", "gguf_q8_0", "mlx_4bit"]
     },
     "SLATier": {
       "type": "string",
@@ -73,6 +84,7 @@
         "vllm_prometheus",
         "vllm_neuron_prometheus",
         "nki_gateway_prometheus",
+        "llamacpp_prometheus",
         "generic_prometheus",
         "passive_only"
       ]
@@ -96,8 +108,15 @@
         "aws_trn1_lnc",
         "aws_trn2_lnc",
         "aws_trn3_lnc",
-        "gcp_tpu_slice"
+        "gcp_tpu_slice",
+        "apple_unified_metal",
+        "edge_single_gpu",
+        "edge_cpu_ram"
       ]
+    },
+    "RecoveryRole": {
+      "type": "string",
+      "enum": ["primary", "standby_dr", "edge_autonomous"]
     },
     "ResidencyPolicy": {
       "type": "string",
@@ -306,8 +325,9 @@
         "require_native_quant": { "type": "boolean" },
         "engine": {
           "type": "string",
-          "enum": ["sglang", "vllm", "vllm-neuron", "nxdi_custom", "jetstream", "generic"]
+          "enum": ["sglang", "vllm", "vllm-neuron", "nxdi_custom", "jetstream", "llama_cpp", "mlx_lm", "ollama", "generic"]
         },
+        "recovery_role": { "$ref": "#/$defs/RecoveryRole" },
         "patch_mode": { "$ref": "#/$defs/PatchMode" },
         "patch_env_var": { "type": "string" },
         "cost_tier": { "$ref": "#/$defs/CostTier" },
@@ -398,6 +418,7 @@
           "type": "object",
           "properties": {
             "allow_model_fallback": { "type": "boolean" },
+            "recovery_failback_hold_sec": { "type": "integer", "minimum": 0 },
             "priority_lanes": { "$ref": "#/$defs/PriorityLanesConfig" },
             "normalization": {
               "type": "object",

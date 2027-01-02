@@ -48,6 +48,7 @@ var (
 
 	validVendors = map[Vendor]bool{
 		VendorNVIDIA: true, VendorAMD: true, VendorAWSNeuron: true, VendorGoogleTPU: true,
+		VendorAppleSilicon: true, VendorEdgeGeneric: true,
 	}
 	validEnvs = map[string]bool{
 		"production": true, "staging": true, "dev": true, "gate1_mock": true,
@@ -65,11 +66,15 @@ var (
 		CostSpotBurst: true, CostEconomy: true, CostWorkhorse: true, CostFlagship: true,
 	}
 	validEngines = map[string]bool{
-		"sglang": true, "vllm": true, "vllm-neuron": true, "nxdi_custom": true, "jetstream": true, "generic": true,
+		"sglang": true, "vllm": true, "vllm-neuron": true, "nxdi_custom": true, "jetstream": true,
+		"llama_cpp": true, "mlx_lm": true, "ollama": true, "generic": true,
 	}
 	validAdapters = map[TelemetryAdapter]bool{
 		AdapterSGLang: true, AdapterVLLM: true, AdapterVLLMNeuron: true,
-		AdapterNKIGateway: true, AdapterGeneric: true, AdapterPassiveOnly: true,
+		AdapterNKIGateway: true, AdapterLlamaCpp: true, AdapterGeneric: true, AdapterPassiveOnly: true,
+	}
+	validRecoveryRoles = map[RecoveryRole]bool{
+		"": true, RecoveryRolePrimary: true, RecoveryRoleStandbyDR: true, RecoveryRoleEdgeAutonomous: true,
 	}
 	validResidencyPolicies = map[ResidencyPolicy]bool{
 		"": true, ResidencyActive: true, ResidencyWarmStandbyL1: true, ResidencyColdStandbyL2: true,
@@ -95,15 +100,17 @@ var (
 		"log_only":                      true,
 	}
 	validCollectiveStacksByVendor = map[Vendor]map[string]bool{
-		VendorNVIDIA:    {"nccl": true, "none_single_slice": true},
-		VendorAMD:       {"rccl": true, "none_single_slice": true},
-		VendorAWSNeuron: {"ncc_neuronlink": true, "none_single_slice": true},
-		VendorGoogleTPU: {"xla_ici": true, "none_single_slice": true},
+		VendorNVIDIA:       {"nccl": true, "none_single_slice": true},
+		VendorAMD:          {"rccl": true, "none_single_slice": true},
+		VendorAWSNeuron:    {"ncc_neuronlink": true, "none_single_slice": true},
+		VendorGoogleTPU:    {"xla_ici": true, "none_single_slice": true},
+		VendorAppleSilicon: {"metal": true, "none_single_slice": true},
+		VendorEdgeGeneric:  {"none_single_slice": true, "nccl": true, "rccl": true},
 	}
 	validInterconnectsByVendor = map[Vendor]map[string]bool{
 		VendorNVIDIA: {
 			"nvswitch_4": true, "nvswitch_5": true, "nvlink_bridge_pair": true,
-			"local_pcie": true, "infiniband_ndr": true, "roce_v2": true,
+			"local_pcie": true, "pcie_gen5": true, "infiniband_ndr": true, "roce_v2": true,
 		},
 		VendorAMD: {
 			"xgmi_k4": true, "xgmi_full_8": true, "local_pcie": true,
@@ -115,6 +122,12 @@ var (
 		},
 		VendorGoogleTPU: {
 			"ici_torus": true,
+		},
+		VendorAppleSilicon: {
+			"apple_unified_fabric": true, "local_loopback": true,
+		},
+		VendorEdgeGeneric: {
+			"local_pcie": true, "pcie_gen5": true, "local_loopback": true,
 		},
 	}
 	amdComputeParts = map[string]int{
@@ -296,7 +309,12 @@ func (v *validatorCtx) checkGuard06IDsAndRefs() {
 			v.add(GuardCode06, SeverityError, scope, fmt.Sprintf("invalid cost_tier %q", p.CostTier), "Use one of: spot_burst, economy, workhorse, flagship")
 		}
 		if !validEngines[p.Engine] {
-			v.add(GuardCode06, SeverityError, scope, fmt.Sprintf("invalid engine %q", p.Engine), "Use one of: sglang, vllm, vllm-neuron, nxdi_custom, jetstream, generic")
+			v.add(GuardCode06, SeverityError, scope, fmt.Sprintf("invalid engine %q", p.Engine), "Use one of: sglang, vllm, vllm-neuron, nxdi_custom, jetstream, llama_cpp, mlx_lm, ollama, generic")
+		}
+		if !validRecoveryRoles[p.RecoveryRole] {
+			v.add(GuardCode06, SeverityError, scope+".recovery_role",
+				fmt.Sprintf("invalid recovery_role %q", p.RecoveryRole),
+				"Use one of: primary, standby_dr, edge_autonomous")
 		}
 		if p.PatchMode != PatchVanilla && p.PatchMode != PatchSurgical {
 			v.add(GuardCode06, SeverityError, scope, fmt.Sprintf("invalid patch_mode %q", p.PatchMode), "Use vanilla or surgical")
@@ -823,6 +841,8 @@ func (v *validatorCtx) checkGuard04HardwareSliceTopology() {
 				v.validateTrainiumSlice(scope, sl, node, prof, trnChipsUsed, trnCoreOwner, trnNodeSliceCount[node.NodeID])
 			case VendorGoogleTPU:
 				v.validateTPUSlice(scope, sl, node, tpuChipsUsed)
+			case VendorAppleSilicon, VendorEdgeGeneric:
+				v.validateEdgeSlice(scope, sl, node)
 			}
 		}
 	}
@@ -1450,6 +1470,19 @@ func (v *validatorCtx) validateTPUSlice(
 	}
 }
 
+func (v *validatorCtx) validateEdgeSlice(
+	scope string,
+	sl SliceConfig,
+	node NodeConfig,
+) {
+	maxMem := float64(node.DeviceCount) * node.HBMGiBPerDevice
+	if sl.HBMBudgetGiB > maxMem+0.05 {
+		v.add(GuardCode04, SeverityError, scope,
+			fmt.Sprintf("edge slice hbm_budget_gib %.2f exceeds node memory %.2f GiB", sl.HBMBudgetGiB, maxMem),
+			"Reduce hbm_budget_gib within physical edge unified memory or VRAM budget")
+	}
+}
+
 func (v *validatorCtx) checkGuard05NativeQuantization() {
 	for _, p := range v.cfg.Pools {
 		scope := "pool:" + p.PoolID
@@ -1475,15 +1508,46 @@ func (v *validatorCtx) checkGuard05NativeQuantization() {
 }
 
 func (v *validatorCtx) checkQuantOnProfile(scope string, p PoolConfig, prof HardwareProfile) {
+	// Turing (sm_75, e.g. NVIDIA_T4_16G) lacks hardware BF16/FP8/FP4 Tensor Cores: fail closed.
+	if prof.NoBF16 {
+		switch p.WeightDType {
+		case QuantBF16, QuantFP8E4M3, QuantFP8FNUZ, QuantFP8OCP, QuantNVFP4, QuantMXFP4, QuantMXFP8:
+			v.add(GuardCode05, SeverityError, scope,
+				fmt.Sprintf("weight_dtype %s is unsupported on %s (%s); Turing lacks hardware BF16/FP8/FP4", p.WeightDType, prof.SKU, prof.Arch),
+				"Use gguf_q4_k_m, gguf_q8_0, awq_int4, or fp16 on NVIDIA_T4_16G")
+			return
+		}
+	}
+
 	switch p.WeightDType {
-	case QuantBF16:
+	case QuantBF16, QuantFP16:
+		return
+
+	case QuantGGUFQ4KM, QuantGGUFQ80:
+		if prof.Vendor == VendorAppleSilicon || prof.Vendor == VendorEdgeGeneric {
+			return
+		}
+		if p.RequireNativeQuant {
+			v.add(GuardCode05, SeverityError, scope,
+				fmt.Sprintf("weight_dtype %s is a software GGUF format invalid with require_native_quant=true on %s", p.WeightDType, prof.SKU),
+				"Set require_native_quant: false or use native silicon quantization")
+		}
+		return
+
+	case QuantMLX4Bit:
+		if prof.Vendor != VendorAppleSilicon {
+			v.add(GuardCode05, SeverityError, scope,
+				fmt.Sprintf("weight_dtype mlx_4bit is strictly supported only on apple_silicon, not %s (%s)", prof.SKU, prof.Vendor),
+				"Use gguf_q4_k_m or native GPU quantization on non-Apple hardware")
+			return
+		}
 		return
 
 	case QuantNVFP4:
-		if prof.Vendor != VendorNVIDIA {
+		if prof.Vendor != VendorNVIDIA && !prof.NativeNVFP4 {
 			v.add(GuardCode05, SeverityError, scope,
-				fmt.Sprintf("weight_dtype nvfp4 is strictly unsupported on non-NVIDIA silicon %s (%s)", prof.SKU, prof.Vendor),
-				"Use mxfp4, fp8_ocp, fp8_e4m3, or bf16 on non-NVIDIA pools")
+				fmt.Sprintf("weight_dtype nvfp4 is strictly unsupported on silicon %s (%s)", prof.SKU, prof.Vendor),
+				"Use mxfp4, fp8_ocp, fp8_e4m3, gguf_q4_k_m, or bf16")
 			return
 		}
 		if prof.NativeNVFP4 {
@@ -1491,12 +1555,12 @@ func (v *validatorCtx) checkQuantOnProfile(scope string, p PoolConfig, prof Hard
 		}
 		if p.RequireNativeQuant {
 			v.add(GuardCode05, SeverityError, scope,
-				fmt.Sprintf("weight_dtype nvfp4 requires Blackwell silicon (B200_SXM/B300_SXM), not %s", prof.SKU),
-				"Switch to fp8_e4m3/bf16 or move pool to B200_SXM/B300_SXM")
+				fmt.Sprintf("weight_dtype nvfp4 requires Blackwell silicon (B200_SXM/B300_SXM/RTX_PRO_6000_BLACKWELL), not %s", prof.SKU),
+				"Switch to fp8_e4m3/bf16 or move pool to Blackwell silicon")
 		} else if prof.Arch == "sm_90a" {
 			v.add(GuardCode05, SeverityInfo, scope,
 				fmt.Sprintf("nvfp4 software-emulated Marlin/Humming compatibility active on Hopper %s (sm_90a)", prof.SKU),
-				"Keep require_native_quant: false for Hopper Marlin/Humming 4-bit inference, or schedule on Blackwell (B200_SXM/B300_SXM) for native FP4 tensor cores")
+				"Keep require_native_quant: false for Hopper Marlin/Humming 4-bit inference, or schedule on Blackwell for native FP4 tensor cores")
 		} else {
 			v.add(GuardCode05, SeverityWarn, scope,
 				fmt.Sprintf("DEGRADED_COMPUTE: nvfp4 requires software dequantization on %s", prof.SKU),
@@ -1595,6 +1659,11 @@ func (v *validatorCtx) checkGuard07WeightsAndTiming() {
 		v.add(GuardCode07, SeverityError, "routing.algorithm",
 			fmt.Sprintf("unsupported routing algorithm %q", r.Algorithm),
 			"Use one of: composite_kv_queue_cost, lowest_cost_first, strict_priority")
+	}
+	if r.RecoveryFailbackHoldSec < 0 {
+		v.add(GuardCode07, SeverityError, "routing.recovery_failback_hold_sec",
+			fmt.Sprintf("recovery_failback_hold_sec must be >= 0, got %d", r.RecoveryFailbackHoldSec),
+			"Set a non-negative hold window in seconds (default 30)")
 	}
 
 	v.validateScoreWeights("routing.weights", r.Weights, r.AllowStickyOverload)

@@ -23,6 +23,7 @@ import (
 	"github.com/vantbhp/magic-box-mesh/internal/breaker"
 	"github.com/vantbhp/magic-box-mesh/internal/canary"
 	"github.com/vantbhp/magic-box-mesh/internal/planner"
+	"github.com/vantbhp/magic-box-mesh/internal/recovery"
 	"github.com/vantbhp/magic-box-mesh/internal/router"
 	"github.com/vantbhp/magic-box-mesh/internal/telemetry"
 	"github.com/vantbhp/magic-box-mesh/internal/version"
@@ -236,6 +237,7 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 	scraperRef.Store(scraper)
 
 	canaries := canary.NewController(cfg.Canary)
+	recMgr := recovery.NewTierManager(cfg, nil)
 
 	rtr, rtrErr := router.NewRouter(router.Dependencies{
 		Config:             cfg,
@@ -244,6 +246,7 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 		Metrics:            scraper,
 		Breakers:           breakers,
 		Canaries:           canaries,
+		Recovery:           recMgr,
 		OnSliceSleepChange: scraper.SetSliceSleeping,
 	})
 	if rtrErr != nil {

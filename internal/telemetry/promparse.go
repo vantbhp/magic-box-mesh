@@ -46,6 +46,11 @@ const (
 	slotNKIKVUsage
 	slotNKICacheHitRate
 
+	// llama.cpp server Prometheus slots.
+	slotLlamaCppRunning
+	slotLlamaCppDeferred
+	slotLlamaCppKVUsage
+
 	// Generic adapter slots.
 	slotGenericRunning
 	slotGenericWaiting
@@ -136,6 +141,15 @@ type nkiAgg struct {
 	hasKVUsage   bool
 	hitRateSum   float64
 	hitRateCount int
+}
+
+type llamacppAgg struct {
+	running    float64
+	hasRunning bool
+	deferred   float64
+	hasWait    bool
+	kvUsage    float64
+	hasKVUsage bool
 }
 
 type genericAgg struct {
@@ -274,6 +288,7 @@ type streamAggregator struct {
 	sglangHasKV    bool
 	vllmEngines    map[vllmEngineKey]*vllmEngineAgg
 	nki            nkiAgg
+	llamacpp       llamacppAgg
 	generic        genericAgg
 	matchedQueueKV int
 }
@@ -383,6 +398,8 @@ func (a *streamAggregator) classifyMetric(name []byte) metricSlot {
 			return s
 		}
 		return classifyVLLMMetric(name, false)
+	case planner.AdapterLlamaCpp:
+		return classifyLlamaCppMetric(name)
 	case planner.AdapterGeneric:
 		return a.classifyGenericMetric(name)
 	default:
@@ -475,6 +492,28 @@ func classifyNKIMetric(name []byte) metricSlot {
 		return slotNKIKVUsage
 	case "nki_box_prefix_cache_hit_rate", "nki_box_cache_hit_rate":
 		return slotNKICacheHitRate
+	default:
+		return slotNone
+	}
+}
+
+func classifyLlamaCppMetric(name []byte) metricSlot {
+	var suffix []byte
+	switch {
+	case bytes.HasPrefix(name, []byte("llamacpp:")):
+		suffix = name[len("llamacpp:"):]
+	case bytes.HasPrefix(name, []byte("llamacpp_")):
+		suffix = name[len("llamacpp_"):]
+	default:
+		return slotNone
+	}
+	switch string(suffix) {
+	case "requests_processing":
+		return slotLlamaCppRunning
+	case "requests_deferred":
+		return slotLlamaCppDeferred
+	case "kv_cache_usage_ratio":
+		return slotLlamaCppKVUsage
 	default:
 		return slotNone
 	}
@@ -694,6 +733,23 @@ func (a *streamAggregator) recordSample(slot metricSlot, labels parsedLabels, va
 		a.nki.hitRateSum += clamp01(val)
 		a.nki.hitRateCount++
 
+	// llama.cpp server metrics.
+	case slotLlamaCppRunning:
+		a.matchedQueueKV++
+		a.llamacpp.running += val
+		a.llamacpp.hasRunning = true
+	case slotLlamaCppDeferred:
+		a.matchedQueueKV++
+		a.llamacpp.deferred += val
+		a.llamacpp.hasWait = true
+	case slotLlamaCppKVUsage:
+		a.matchedQueueKV++
+		clamped := clamp01(val / a.kvScale)
+		if !a.llamacpp.hasKVUsage || clamped > a.llamacpp.kvUsage {
+			a.llamacpp.kvUsage = clamped
+			a.llamacpp.hasKVUsage = true
+		}
+
 	// Generic adapter metrics.
 	case slotGenericRunning:
 		a.matchedQueueKV++
@@ -726,6 +782,8 @@ func (a *streamAggregator) finalize(snap *SliceMetricsSnapshot, meta *parseMeta)
 		a.finalizeVLLM(snap, meta)
 	case planner.AdapterNKIGateway:
 		a.finalizeNKIGateway(snap, meta)
+	case planner.AdapterLlamaCpp:
+		a.finalizeLlamaCpp(snap)
 	case planner.AdapterGeneric:
 		a.finalizeGeneric(snap, meta)
 	}
@@ -907,6 +965,19 @@ func (a *streamAggregator) finalizeNKIGateway(snap *SliceMetricsSnapshot, meta *
 		if !meta.hasCacheCounters || snap.PrefixCacheQuery == 0 {
 			snap.CacheHitRate = rate
 		}
+	}
+}
+
+func (a *streamAggregator) finalizeLlamaCpp(snap *SliceMetricsSnapshot) {
+	if a.llamacpp.hasRunning {
+		snap.ScrapedRunning = a.llamacpp.running
+	}
+	if a.llamacpp.hasWait {
+		snap.ScrapedWaiting = a.llamacpp.deferred
+	}
+	if a.llamacpp.hasKVUsage {
+		snap.KVUsage = a.llamacpp.kvUsage
+		snap.HasKVUsage = true
 	}
 }
 

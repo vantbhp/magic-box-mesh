@@ -50,6 +50,7 @@ func TestContract_MagicBoxNodeV1SchemaMatchesEnums(t *testing.T) {
 		string(planner.HypervisorROCm): "ROCM_BOX_USE_PATCH",
 		string(planner.HypervisorNKI):  "NKI_KERNEL_POLICY",
 		string(planner.HypervisorTPU):  "TPU_BOX_USE_PATCH",
+		string(planner.HypervisorEdge): "EDGE_BOX_USE_PATCH",
 	}
 	for hv, wantEnv := range wantKillSwitches {
 		if got := doc.Invariants.KillSwitches[hv]; got != wantEnv {
@@ -73,12 +74,15 @@ func TestContract_MagicBoxNodeV1SchemaMatchesEnums(t *testing.T) {
 		string(planner.VendorAMD),
 		string(planner.VendorAWSNeuron),
 		string(planner.VendorGoogleTPU),
+		string(planner.VendorAppleSilicon),
+		string(planner.VendorEdgeGeneric),
 	})
 	assertEnumSet("HypervisorKind", doc.Defs["HypervisorKind"].Enum, []string{
 		string(planner.HypervisorCUDA),
 		string(planner.HypervisorROCm),
 		string(planner.HypervisorNKI),
 		string(planner.HypervisorTPU),
+		string(planner.HypervisorEdge),
 	})
 	assertEnumSet("QuantFormat", doc.Defs["QuantFormat"].Enum, []string{
 		string(planner.QuantNVFP4),
@@ -89,6 +93,10 @@ func TestContract_MagicBoxNodeV1SchemaMatchesEnums(t *testing.T) {
 		string(planner.QuantFP8OCP),
 		string(planner.QuantAWQINT4),
 		string(planner.QuantBF16),
+		string(planner.QuantFP16),
+		string(planner.QuantGGUFQ4KM),
+		string(planner.QuantGGUFQ80),
+		string(planner.QuantMLX4Bit),
 	})
 	assertEnumSet("SLATier", doc.Defs["SLATier"].Enum, []string{
 		string(planner.SLARealtime),
@@ -110,6 +118,7 @@ func TestContract_MagicBoxNodeV1SchemaMatchesEnums(t *testing.T) {
 		string(planner.AdapterVLLM),
 		string(planner.AdapterVLLMNeuron),
 		string(planner.AdapterNKIGateway),
+		string(planner.AdapterLlamaCpp),
 		string(planner.AdapterGeneric),
 		string(planner.AdapterPassiveOnly),
 	})
@@ -126,7 +135,12 @@ func TestContract_MagicBoxNodeV1SchemaMatchesEnums(t *testing.T) {
 		}
 	}
 	assertEnumSet("PoolConfig.engine", engineEnums, []string{
-		"sglang", "vllm", "vllm-neuron", "nxdi_custom", "jetstream", "generic",
+		"sglang", "vllm", "vllm-neuron", "nxdi_custom", "jetstream", "llama_cpp", "mlx_lm", "ollama", "generic",
+	})
+	assertEnumSet("RecoveryRole", doc.Defs["RecoveryRole"].Enum, []string{
+		string(planner.RecoveryRolePrimary),
+		string(planner.RecoveryRoleStandbyDR),
+		string(planner.RecoveryRoleEdgeAutonomous),
 	})
 	assertEnumSet("ResidencyPolicy", doc.Defs["ResidencyPolicy"].Enum, []string{
 		string(planner.ResidencyActive),

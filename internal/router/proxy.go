@@ -23,6 +23,7 @@ import (
 	"github.com/vantbhp/magic-box-mesh/internal/breaker"
 	"github.com/vantbhp/magic-box-mesh/internal/canary"
 	"github.com/vantbhp/magic-box-mesh/internal/planner"
+	"github.com/vantbhp/magic-box-mesh/internal/recovery"
 )
 
 // Fixed 32 KiB buffer pool with strict capacity guard on Get and Put (TRAP-02).
@@ -323,19 +324,30 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 			candidates = filterCandidatesByServingRole(candidates, endpointKind, servingRoleHdr)
 			candidates = filterCandidatesByMaxContext(candidates, estTokens)
 
+			// Apply tiered live recovery selection (primary -> standby_dr -> edge_autonomous) with anti-flap hold.
+			tierCandidates := candidates
+			activeRecoveryTier := planner.RecoveryRolePrimary
+			if rt.recovery != nil {
+				tierHealth := rt.computeRecoveryTierHealth(candidates)
+				activeRecoveryTier, _ = rt.recovery.SelectActiveTier(curModelID, tierHealth)
+				if tierFiltered := filterCandidatesByRecoveryRole(candidates, activeRecoveryTier); len(tierFiltered) > 0 {
+					tierCandidates = tierFiltered
+				}
+			}
+
 			// Evaluate canary routing and asynchronous shadow mirroring decision.
 			var canaryDec canary.Decision
 			if rt.canaries != nil {
 				canaryDec = rt.canaries.Decide(curModelID, sessionKey, canaryOverride)
 			}
 
-			primaryCandidates := candidates
+			primaryCandidates := tierCandidates
 			var baselineFallback []Candidate
 			if canaryDec.TargetPoolID != "" {
-				poolFiltered := filterCandidatesByPool(candidates, canaryDec.TargetPoolID)
+				poolFiltered := filterCandidatesByPool(tierCandidates, canaryDec.TargetPoolID)
 				if len(poolFiltered) > 0 {
 					primaryCandidates = poolFiltered
-				} else if canaryDec.RolledBack {
+				} else if canaryDec.RolledBack && activeRecoveryTier == planner.RecoveryRolePrimary {
 					if !allowFallback {
 						rt.stats.rejected503.Add(1)
 						w.Header().Set("Retry-After", "2")
@@ -346,8 +358,8 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 					enqueueFallbacks(curModelID, hop.depth)
 					continue
 				} else {
-					// Client pinned vendor outside canaryDec.TargetPoolID: clear canary attribution
-					// so unrelated vendor outcomes never pollute canary rollback statistics.
+					// Client pinned vendor or failed over outside canaryDec.TargetPoolID: clear canary attribution
+					// so unrelated pool outcomes never pollute canary rollback statistics.
 					canaryDec.Role = canary.RoleNone
 					canaryDec.ExperimentID = ""
 					canaryDec.ShouldShadow = false
@@ -359,7 +371,7 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 				isForcedCanary := overrideLower == "force" || overrideLower == "canary"
 				if canaryDec.Role == canary.RoleCanary && !canaryDec.RolledBack && !isForcedCanary {
 					if expStatus, hasExp := rt.canaries.Status(canaryDec.ExperimentID); hasExp && expStatus.BaselinePoolID != "" {
-						baselineFallback = filterCandidatesByPool(candidates, expStatus.BaselinePoolID)
+						baselineFallback = filterCandidatesByPool(tierCandidates, expStatus.BaselinePoolID)
 					}
 				}
 			}
@@ -402,6 +414,23 @@ func (rt *meshRouter) handleInference(endpointKind string) http.HandlerFunc {
 				if r.Context().Err() != nil {
 					rt.stats.clientCancellations.Add(1)
 					return
+				}
+
+				// Re-evaluate live recovery tier on retry so a mid-request primary breaker trip
+				// promotes cleanly to standby_dr or edge_autonomous within the same request.
+				if attempt > 0 && rt.recovery != nil {
+					tierHealth := rt.computeRecoveryTierHealth(candidates)
+					nextTier, _ := rt.recovery.SelectActiveTier(curModelID, tierHealth)
+					if nextTier != activeRecoveryTier {
+						activeRecoveryTier = nextTier
+						if nextFiltered := filterCandidatesByRecoveryRole(candidates, nextTier); len(nextFiltered) > 0 {
+							activePool = nextFiltered
+							activeCanaryRole = canary.RoleNone
+							canaryDec.ExperimentID = ""
+							switchedToBaseline = true
+							lockedPrimaryVendor = ""
+						}
+					}
 				}
 
 				poolForAttempt := activePool
@@ -1132,6 +1161,7 @@ func (rt *meshRouter) commitAndStream(
 		w.Header().Set(HeaderSelectedPool, cand.Pool.PoolID)
 		w.Header().Set(HeaderSelectedSlice, sliceID)
 		w.Header().Set(HeaderSelectedVendor, string(cand.Pool.Vendor))
+		w.Header().Set(HeaderRecoveryRole, string(recovery.NormalizeRecoveryRole(cand.Pool.RecoveryRole)))
 		w.Header().Set(HeaderMeshState, strings.ToLower(string(rt.operationalStateWithSnap(snap))))
 		if canaryDec.Role != "" && canaryDec.Role != canary.RoleNone {
 			w.Header().Set(HeaderCanaryRole, string(canaryDec.Role))
@@ -1790,6 +1820,45 @@ func filterCandidatesByPool(cands []Candidate, poolID string) []Candidate {
 		}
 	}
 	return out
+}
+
+func filterCandidatesByRecoveryRole(cands []Candidate, role planner.RecoveryRole) []Candidate {
+	target := recovery.NormalizeRecoveryRole(role)
+	out := make([]Candidate, 0, len(cands))
+	for _, c := range cands {
+		if recovery.NormalizeRecoveryRole(c.Pool.RecoveryRole) == target {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (rt *meshRouter) isSliceRoutableForRecovery(sliceID string) bool {
+	if rt.residency != nil && !rt.residency.IsActive(sliceID) {
+		return false
+	}
+	if rt.breakers != nil {
+		if st, ok := rt.breakers.Status(sliceID); ok {
+			if st.State == breaker.StateOpen || st.State == breaker.StateDraining {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (rt *meshRouter) computeRecoveryTierHealth(cands []Candidate) map[planner.RecoveryRole]bool {
+	health := make(map[planner.RecoveryRole]bool, len(recovery.RecoveryTierOrder))
+	for _, c := range cands {
+		role := recovery.NormalizeRecoveryRole(c.Pool.RecoveryRole)
+		if health[role] {
+			continue
+		}
+		if rt.isSliceRoutableForRecovery(c.Slice.SliceID) {
+			health[role] = true
+		}
+	}
+	return health
 }
 
 func parseBoolHeader(raw string) bool {

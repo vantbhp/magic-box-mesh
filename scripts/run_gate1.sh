@@ -22,7 +22,7 @@ GO_TEST_STDERR="reports/go_test.stderr.log"
 printf '{"binaries": [], "sha256sums_verified": false, "all_static_verified": false}\n' > "${BINARY_AUDIT_JSON}"
 printf '{"cases": [], "total": 0, "passed": 0, "failed": 0}\n' > "${CLI_E2E_JSON}"
 
-VERSION="${MESH_VERSION:-v0.1.3-gate1}"
+VERSION="${MESH_VERSION:-v0.1.4-gate1}"
 GIT_SHA="${GIT_SHA:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"
 BUILD_DATE="$(python3 - <<'PY'
 import datetime as dt
@@ -154,7 +154,7 @@ raw = sys.argv[1]
 MOD_PREFIX = "github.com/vantbhp/magic-box-mesh/"
 INT_PREFIX = MOD_PREFIX + "internal/"
 LAYER0 = frozenset({"planner", "version", "testutil"})
-LAYER1 = frozenset({"telemetry", "breaker", "canary", "emitter"})
+LAYER1 = frozenset({"telemetry", "breaker", "canary", "emitter", "recovery"})
 LAYER2 = frozenset({"router", "doctor"})
 
 violations = []
@@ -192,7 +192,7 @@ for line in raw.splitlines():
                 f"Layer-1 internal/{cur_pkg} has forbidden horizontal/upward imports: {sorted(set(forbidden))}"
             )
     elif cur_pkg in LAYER2:
-        allowed_l2 = LAYER0 | {"telemetry", "breaker", "canary"}
+        allowed_l2 = LAYER0 | {"telemetry", "breaker", "canary", "recovery"}
         forbidden = [t for t in other_internal if t not in allowed_l2]
         if forbidden:
             violations.append(
