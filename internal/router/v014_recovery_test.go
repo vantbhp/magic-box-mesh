@@ -529,20 +529,24 @@ func TestV014_LiveRecoveryFailoverAntiFlapDrillRollbackAndMetrics(t *testing.T) 
 		t.Fatalf("active SSE stream dropped chunks during rollback: %q", streamBody)
 	}
 
-	// Verify /admin/v1/state reflects the rolled-back Golden Vault SHA-256 and expose_debug_headers=false.
+	// Verify /admin/v1/state reflects the rolled-back Golden Vault SHA-256, active_vault_sha256, and expose_debug_headers=false.
 	stateCode2, stateBody2 := adminReq(http.MethodGet, "/admin/v1/state", nil, true)
 	if stateCode2 != http.StatusOK {
 		t.Fatalf("GET /admin/v1/state post-rollback = %d, want 200", stateCode2)
 	}
 	var stateAfter struct {
-		MeshConfigSHA256   string `json:"mesh_config_sha256"`
-		ExposeDebugHeaders bool   `json:"expose_debug_headers"`
+		MeshConfigSHA256   string                           `json:"mesh_config_sha256"`
+		ExposeDebugHeaders bool                             `json:"expose_debug_headers"`
+		Recovery           *recovery.RecoveryStatusSnapshot `json:"recovery"`
 	}
 	if err := json.Unmarshal(stateBody2, &stateAfter); err != nil {
 		t.Fatalf("decode post-rollback state: %v", err)
 	}
 	if stateAfter.MeshConfigSHA256 != validVault.MeshConfigSHA256 || stateAfter.ExposeDebugHeaders {
 		t.Fatalf("post-rollback state = %+v, want sha=%s expose_debug_headers=false", stateAfter, validVault.MeshConfigSHA256)
+	}
+	if stateAfter.Recovery == nil || stateAfter.Recovery.ActiveVaultSHA256 != validVault.VaultSHA256 {
+		t.Fatalf("post-rollback state.recovery.active_vault_sha256 = %+v, want %s", stateAfter.Recovery, validVault.VaultSHA256)
 	}
 
 	// 9. Verify GET /admin/v1/recovery/status and Prometheus metrics in GET /metrics.
@@ -554,7 +558,8 @@ func TestV014_LiveRecoveryFailoverAntiFlapDrillRollbackAndMetrics(t *testing.T) 
 	if err := json.Unmarshal(recBody, &recSnap); err != nil {
 		t.Fatalf("decode recovery status: %v", err)
 	}
-	if recSnap.RollbackCount != 1 || recSnap.MeshConfigSHA256 != validVault.MeshConfigSHA256 || recSnap.FailbackHoldSec != 45 {
+	if recSnap.RollbackCount != 1 || recSnap.MeshConfigSHA256 != validVault.MeshConfigSHA256 ||
+		recSnap.ActiveVaultSHA256 != validVault.VaultSHA256 || recSnap.FailbackHoldSec != 45 {
 		t.Fatalf("unexpected recovery status snapshot: %+v", recSnap)
 	}
 

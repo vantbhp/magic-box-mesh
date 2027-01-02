@@ -311,16 +311,18 @@ func check03NetworkPosture(cfg *planner.MeshConfig, mockProfile MockProfile) Doc
 			}
 		}
 
-		if len(cfg.Network.AllowedCIDRs) > 0 {
-			for _, pool := range cfg.Pools {
-				for _, sl := range pool.Slices {
-					inAllowed, cidrErr := planner.IsEndpointInCIDRs(sl.Endpoint, cfg.Network.AllowedCIDRs)
-					if cidrErr != nil || !inAllowed {
-						configIssues = append(configIssues, fmt.Sprintf(
-							"slice %q endpoint %q is outside network.allowed_cidrs %v",
-							sl.SliceID, sl.Endpoint, cfg.Network.AllowedCIDRs,
-						))
-					}
+		for _, pool := range cfg.Pools {
+			for _, sl := range pool.Slices {
+				inAllowed, epErr := planner.IsEndpointAllowedStatic(
+					sl.Endpoint,
+					cfg.Network.AllowedCIDRs,
+					cfg.Network.AllowedEgressDomains,
+				)
+				if epErr != nil || !inAllowed {
+					configIssues = append(configIssues, fmt.Sprintf(
+						"slice %q endpoint %q violates network.allowed_cidrs / network.allowed_egress_domains policy",
+						sl.SliceID, sl.Endpoint,
+					))
 				}
 			}
 		}

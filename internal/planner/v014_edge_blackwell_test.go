@@ -236,3 +236,147 @@ func TestV014_EdgeProfilesAppleM4T4AndL4Physics(t *testing.T) {
 		}
 	})
 }
+
+func TestV014_A100SXM440GProfileAndGuards(t *testing.T) {
+	for _, alias := range []string{"A100", "A100_40G", "A100_SXM4_40G", "A100_SXM4_40GB"} {
+		prof, ok := planner.LookupHardwareProfile(alias)
+		if !ok {
+			t.Fatalf("LookupHardwareProfile(%q) returned not found", alias)
+		}
+		if prof.SKU != "A100_SXM4_40G" || prof.Arch != "sm_80" || prof.Vendor != planner.VendorNVIDIA {
+			t.Fatalf("unexpected profile for %q: %+v", alias, prof)
+		}
+		if prof.NativeFP8 || prof.NativeNVFP4 || prof.NativeMXFP4 {
+			t.Fatalf("A100_SXM4_40G (sm_80) must not claim native FP8/FP4: %+v", prof)
+		}
+		for _, mig := range []string{"1g.5gb", "1g.10gb", "2g.10gb", "3g.20gb", "4g.20gb", "7g.40gb"} {
+			if _, exists := prof.MIGProfiles[mig]; !exists {
+				t.Fatalf("A100_SXM4_40G missing MIG profile %q", mig)
+			}
+		}
+	}
+
+	// Valid BF16 + nvlink_3 on A100_SXM4_40G passes.
+	cfgOK := mustParseValid(t)
+	cfgOK.FabricDomains[0].InterconnectKind = "nvlink_3"
+	cfgOK.Nodes[0].SKU = "A100_SXM4_40G"
+	cfgOK.Nodes[0].Arch = "sm_80"
+	cfgOK.Nodes[0].DeviceCount = 1
+	cfgOK.Nodes[0].HBMGiBPerDevice = 39.59
+	cfgOK.Pools[0].WeightDType = planner.QuantBF16
+	cfgOK.Pools[0].RequireNativeQuant = true
+	cfgOK.Pools[0].Slices[0].HBMBudgetGiB = 38.0
+	cfgOK.Pools[0].Slices[0].Parallelism = planner.ParallelismConfig{TP: 1, PP: 1, EP: 1, DP: 1}
+	cfgOK.Pools[0].Slices[0].HardwareSlice = planner.HardwareSliceConfig{Kind: "nvidia_exclusive", GPUIndices: []int{0}}
+	if vs := planner.Validate(cfgOK); hasViolation(vs, "", planner.SeverityError) {
+		t.Fatalf("A100_SXM4_40G BF16 failed validation: %+v", vs)
+	}
+
+	// Native FP8 on Ampere sm_80 with require_native_quant=true must fail MESH-GUARD-05.
+	cfgBadFP8 := mustParseValid(t)
+	cfgBadFP8.FabricDomains[0].InterconnectKind = "local_pcie"
+	cfgBadFP8.Nodes[0].SKU = "A100_SXM4_40G"
+	cfgBadFP8.Nodes[0].Arch = "sm_80"
+	cfgBadFP8.Nodes[0].DeviceCount = 1
+	cfgBadFP8.Nodes[0].HBMGiBPerDevice = 39.59
+	cfgBadFP8.Pools[0].WeightDType = planner.QuantFP8E4M3
+	cfgBadFP8.Pools[0].RequireNativeQuant = true
+	cfgBadFP8.Pools[0].Slices[0].HBMBudgetGiB = 38.0
+	cfgBadFP8.Pools[0].Slices[0].Parallelism = planner.ParallelismConfig{TP: 1, PP: 1, EP: 1, DP: 1}
+	cfgBadFP8.Pools[0].Slices[0].HardwareSlice = planner.HardwareSliceConfig{Kind: "nvidia_exclusive", GPUIndices: []int{0}}
+	if vs := planner.Validate(cfgBadFP8); !hasViolation(vs, planner.GuardCode05, planner.SeverityError) {
+		t.Fatalf("expected MESH-GUARD-05 error for require_native_quant FP8 on A100_SXM4_40G, got %+v", vs)
+	}
+}
+
+func TestV015_A100SXM480GProfileMIGAndGuards(t *testing.T) {
+	for _, alias := range []string{"A100_80G", "A100_SXM4_80G", "A100_SXM4_80GB"} {
+		prof, ok := planner.LookupHardwareProfile(alias)
+		if !ok {
+			t.Fatalf("LookupHardwareProfile(%q) returned not found", alias)
+		}
+		if prof.SKU != "A100_SXM4_80G" || prof.Arch != "sm_80" || prof.Vendor != planner.VendorNVIDIA {
+			t.Fatalf("unexpected profile for %q: %+v", alias, prof)
+		}
+		if prof.HBMGiBPerAccelerator != 79.25 {
+			t.Fatalf("A100_SXM4_80G HBMGiBPerAccelerator = %v, want 79.25", prof.HBMGiBPerAccelerator)
+		}
+		if prof.NativeFP8 || prof.NativeNVFP4 || prof.NativeMXFP4 || prof.NativeMXFP8 {
+			t.Fatalf("A100_SXM4_80G (sm_80) must not claim native FP8/FP4: %+v", prof)
+		}
+		for _, mig := range []string{"1g.10gb", "1g.20gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb"} {
+			if _, exists := prof.MIGProfiles[mig]; !exists {
+				t.Fatalf("A100_SXM4_80G missing MIG profile %q", mig)
+			}
+		}
+	}
+
+	// Valid BF16 + nvlink_3 on A100_SXM4_80G passes.
+	cfgOK := mustParseValid(t)
+	cfgOK.FabricDomains[0].InterconnectKind = "nvlink_3"
+	cfgOK.Nodes[0].SKU = "A100_SXM4_80G"
+	cfgOK.Nodes[0].Arch = "sm_80"
+	cfgOK.Nodes[0].DeviceCount = 1
+	cfgOK.Nodes[0].HBMGiBPerDevice = 79.25
+	cfgOK.Pools[0].WeightDType = planner.QuantBF16
+	cfgOK.Pools[0].RequireNativeQuant = true
+	cfgOK.Pools[0].Slices[0].HBMBudgetGiB = 76.0
+	cfgOK.Pools[0].Slices[0].Parallelism = planner.ParallelismConfig{TP: 1, PP: 1, EP: 1, DP: 1}
+	cfgOK.Pools[0].Slices[0].HardwareSlice = planner.HardwareSliceConfig{Kind: "nvidia_exclusive", GPUIndices: []int{0}}
+	if vs := planner.Validate(cfgOK); hasViolation(vs, "", planner.SeverityError) {
+		t.Fatalf("A100_SXM4_80G BF16 failed validation: %+v", vs)
+	}
+
+	// Validate MIG profiles on A100_SXM4_80G.
+	for _, tc := range []struct {
+		profile string
+		hbmGiB  float64
+	}{
+		{profile: "1g.10gb", hbmGiB: 9.0},
+		{profile: "2g.20gb", hbmGiB: 18.5},
+		{profile: "3g.40gb", hbmGiB: 39.0},
+		{profile: "7g.80gb", hbmGiB: 78.0},
+	} {
+		t.Run("mig_"+tc.profile, func(t *testing.T) {
+			cfgMIG := mustParseValid(t)
+			cfgMIG.FabricDomains[0].InterconnectKind = "nvlink_3"
+			cfgMIG.Nodes[0].SKU = "A100_SXM4_80G"
+			cfgMIG.Nodes[0].Arch = "sm_80"
+			cfgMIG.Nodes[0].DeviceCount = 1
+			cfgMIG.Nodes[0].HBMGiBPerDevice = 79.25
+			cfgMIG.Pools[0].WeightDType = planner.QuantBF16
+			cfgMIG.Pools[0].RequireNativeQuant = true
+			cfgMIG.Pools[0].Slices[0].HBMBudgetGiB = tc.hbmGiB
+			cfgMIG.Pools[0].Slices[0].Parallelism = planner.ParallelismConfig{TP: 1, PP: 1, EP: 1, DP: 1}
+			cfgMIG.Pools[0].Slices[0].HardwareSlice = planner.HardwareSliceConfig{
+				Kind:       "nvidia_mig",
+				GPUIndices: []int{0},
+				MIGProfile: tc.profile,
+				MIGSliceID: "mig-0",
+			}
+			if vs := planner.Validate(cfgMIG); hasViolation(vs, "", planner.SeverityError) {
+				t.Fatalf("A100_SXM4_80G MIG %s failed validation: %+v", tc.profile, vs)
+			}
+		})
+	}
+
+	// Native FP8/NVFP4/MXFP4 with require_native_quant=true must fail MESH-GUARD-05 on sm_80.
+	for _, dtype := range []planner.QuantFormat{planner.QuantFP8E4M3, planner.QuantNVFP4, planner.QuantMXFP4} {
+		t.Run("reject_native_"+string(dtype), func(t *testing.T) {
+			cfgBad := mustParseValid(t)
+			cfgBad.FabricDomains[0].InterconnectKind = "local_pcie"
+			cfgBad.Nodes[0].SKU = "A100_SXM4_80G"
+			cfgBad.Nodes[0].Arch = "sm_80"
+			cfgBad.Nodes[0].DeviceCount = 1
+			cfgBad.Nodes[0].HBMGiBPerDevice = 79.25
+			cfgBad.Pools[0].WeightDType = dtype
+			cfgBad.Pools[0].RequireNativeQuant = true
+			cfgBad.Pools[0].Slices[0].HBMBudgetGiB = 76.0
+			cfgBad.Pools[0].Slices[0].Parallelism = planner.ParallelismConfig{TP: 1, PP: 1, EP: 1, DP: 1}
+			cfgBad.Pools[0].Slices[0].HardwareSlice = planner.HardwareSliceConfig{Kind: "nvidia_exclusive", GPUIndices: []int{0}}
+			if vs := planner.Validate(cfgBad); !hasViolation(vs, planner.GuardCode05, planner.SeverityError) {
+				t.Fatalf("expected MESH-GUARD-05 error for require_native_quant %s on A100_SXM4_80G, got %+v", dtype, vs)
+			}
+		})
+	}
+}

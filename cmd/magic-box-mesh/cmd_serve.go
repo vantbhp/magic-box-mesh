@@ -50,6 +50,7 @@ type serveOptions struct {
 	adminListenOverride string
 	allowPublicBind     bool
 	logFormat           string
+	vaultPath           string
 	nodeFragments       []string
 	hooks               *serveHooks
 }
@@ -59,6 +60,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, hook
 		"mesh":              {kind: flagKindValue},
 		"config":            {kind: flagKindValue},
 		"c":                 {kind: flagKindValue},
+		"vault":             {kind: flagKindValue},
 		"node-fragment":     {kind: flagKindValue},
 		"listen":            {kind: flagKindValue},
 		"admin-listen":      {kind: flagKindValue},
@@ -85,6 +87,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer, hook
 	fs.StringVar(&meshFlag, "mesh", "", "path to mesh.yaml")
 	fs.StringVar(&configFlag, "config", "", "alias for --mesh")
 	fs.StringVar(&shortConfigFlag, "c", "", "short alias for --mesh")
+	fs.StringVar(&opts.vaultPath, "vault", "", "optional path to verified Golden Vault JSON baseline")
 	fs.Var(&nodeFragments, "node-fragment", "repeatable path to magic-box-node/v1 node fragment YAML")
 	fs.StringVar(&opts.listenOverride, "listen", "", "override network.listen_data_plane")
 	fs.StringVar(&opts.adminListenOverride, "admin-listen", "", "override network.listen_admin")
@@ -191,6 +194,19 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 			cfg.Metadata.Name, len(errViolations), strings.Join(errViolations, "; "))
 	}
 
+	// Optional Golden Vault baseline verification at boot (fail-closed on tamper or drift).
+	var activeVaultSHA string
+	if vaultPath := strings.TrimSpace(opts.vaultPath); vaultPath != "" {
+		vault, loadVaultErr := recovery.LoadGoldenVault(vaultPath)
+		if loadVaultErr != nil {
+			return fmt.Errorf("load golden vault baseline %q: %w", vaultPath, loadVaultErr)
+		}
+		if verifyErr := recovery.VerifyGoldenVaultAgainstConfig(vault, cfg); verifyErr != nil {
+			return fmt.Errorf("golden vault baseline %q verification failed: %w", vaultPath, verifyErr)
+		}
+		activeVaultSHA = vault.VaultSHA256
+	}
+
 	for _, warn := range bindWarnings {
 		logger.Warn("public/non-loopback bind override active", "detail", warn)
 	}
@@ -215,6 +231,7 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 	scraper := telemetry.NewScraper(
 		cfg.Telemetry,
 		cfg.Pools,
+		telemetry.WithNetworkPolicy(cfg.Network.AllowedCIDRs, cfg.Network.AllowedEgressDomains),
 		telemetry.WithOnSnapshot(func(snap telemetry.SliceMetricsSnapshot) {
 			var inFlight int64
 			if sc := scraperRef.Load(); sc != nil {
@@ -238,6 +255,9 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 
 	canaries := canary.NewController(cfg.Canary)
 	recMgr := recovery.NewTierManager(cfg, nil)
+	if activeVaultSHA != "" {
+		recMgr.SetActiveVaultSHA256(activeVaultSHA)
+	}
 
 	rtr, rtrErr := router.NewRouter(router.Dependencies{
 		Config:             cfg,
@@ -368,6 +388,7 @@ func serveConfig(ctx context.Context, cfg *planner.MeshConfig, meshPath string, 
 		"admin_listen", adminLn.Addr().String(),
 		"slices", len(sliceIDs),
 		"operational_state", string(rtr.OperationalState()),
+		"active_vault_sha256", activeVaultSHA,
 	)
 
 	if opts.hooks != nil && opts.hooks.onReady != nil {
@@ -582,11 +603,12 @@ func validateServeBindSecurity(
 
 func printServeUsage(w io.Writer) {
 	_, _ = io.WriteString(w, `Usage:
-  magic-box-mesh serve [--mesh <mesh.yaml>] [--node-fragment <frag.yaml> ...] [--listen <ip:port>] [--admin-listen <ip:port>] [--allow-public-bind] [--log-format text|json]
-  magic-box-mesh serve <mesh.yaml> [--node-fragment <frag.yaml> ...] [--listen <ip:port>] [--admin-listen <ip:port>] [--log-format text|json]
+  magic-box-mesh serve [--mesh <mesh.yaml>] [--vault <vault.json>] [--node-fragment <frag.yaml> ...] [--listen <ip:port>] [--admin-listen <ip:port>] [--allow-public-bind] [--log-format text|json]
+  magic-box-mesh serve <mesh.yaml> [--vault <vault.json>] [--node-fragment <frag.yaml> ...] [--listen <ip:port>] [--admin-listen <ip:port>] [--log-format text|json]
 
 Flags:
   --mesh, --config, -c <path>   Path to mesh.yaml configuration file
+  --vault <path>                Optional Golden Vault JSON baseline verified fail-closed at boot
   --node-fragment <path>        Repeatable magic-box-node/v1 fragment YAML to merge into mesh
   --listen <ip:port>            Override network.listen_data_plane
   --admin-listen <ip:port>      Override network.listen_admin

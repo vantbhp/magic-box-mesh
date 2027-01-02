@@ -795,9 +795,26 @@ func (rt *meshRouter) attemptPreCommit(
 	upReq.ContentLength = int64(len(attemptBody))
 	rt.populateUpstreamHeaders(snap, upReq.Header, r.Header, r.URL.Path, cand.Slice.APIKeyEnv)
 
+	ttftTimeout := snap.effectiveTTFTTimeout(cand)
+	tbtTimeout := snap.effectiveTBTTimeout(cand)
+
 	startTime := rt.clock()
+	// Enforce each slice's own TTFT budget while waiting for response headers so raising the
+	// shared Transport ResponseHeaderTimeout for a serverless cold-start slice never delays
+	// zombie detection on faster slices.
+	var headerTimedOut atomic.Bool
+	var headerTimer *time.Timer
+	if ttftTimeout > 0 {
+		headerTimer = time.AfterFunc(ttftTimeout, func() {
+			headerTimedOut.Store(true)
+			cancelUpstream()
+		})
+	}
 	// #nosec G704 -- upstream slice endpoints are validated by planner.Validate and redirects are disabled
-	resp, err := rt.httpClient.Do(upReq)
+	resp, err := snap.httpClient.Do(upReq)
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
 	if err != nil {
 		cancelUpstream()
 		if r.Context().Err() != nil {
@@ -805,6 +822,13 @@ func (rt *meshRouter) attemptPreCommit(
 				err:            r.Context().Err(),
 				outcome:        breaker.OutcomeClientCanceled,
 				clientCanceled: true,
+			}
+		}
+		if headerTimedOut.Load() {
+			return nil, &preCommitError{
+				err:       breaker.ErrTTFTTimeout,
+				outcome:   breaker.OutcomeTTFTZombie,
+				retryable: true,
 			}
 		}
 		return nil, &preCommitError{
@@ -848,8 +872,13 @@ func (rt *meshRouter) attemptPreCommit(
 		}
 	}
 
-	ttftTimeout := snap.effectiveTTFTTimeout(cand)
-	tbtTimeout := snap.effectiveTBTTimeout(cand)
+	remainingTTFT := ttftTimeout
+	if headerElapsed := rt.clock().Sub(startTime); headerElapsed > 0 {
+		remainingTTFT = ttftTimeout - headerElapsed
+		if remainingTTFT < time.Millisecond {
+			remainingTTFT = time.Millisecond
+		}
+	}
 
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	isSSE := strings.Contains(contentType, "text/event-stream")
@@ -861,10 +890,10 @@ func (rt *meshRouter) attemptPreCommit(
 	defer releaseProxyBuf(bufPtr)
 	buf := *bufPtr
 
-	// Non-streaming path: wait under TTFTTimeout for first response chunk before committing.
+	// Non-streaming path: wait under remaining TTFT budget for first response chunk before committing.
 	if !isSSE {
 		var timedOut atomic.Bool
-		timer := time.AfterFunc(ttftTimeout, func() {
+		timer := time.AfterFunc(remainingTTFT, func() {
 			timedOut.Store(true)
 			cancelUpstream()
 		})
@@ -920,8 +949,8 @@ func (rt *meshRouter) attemptPreCommit(
 		return res, nil
 	}
 
-	// SSE streaming path: wait under TTFT budget for the first semantic or terminal SSE event.
-	watchdog := breaker.NewStreamBudgetWatchdog(ttftTimeout, tbtTimeout)
+	// SSE streaming path: wait under remaining TTFT budget for the first semantic or terminal SSE event.
+	watchdog := breaker.NewStreamBudgetWatchdog(remainingTTFT, tbtTimeout)
 	parser := NewSSEParser(MaxSSELineBytes)
 	classifier := NewSSEEventClassifier(MaxSSELineBytes)
 

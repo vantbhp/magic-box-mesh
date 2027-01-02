@@ -2,6 +2,16 @@
 
 All notable changes to **`magic-box-mesh`** are documented in this file.
 
+## [v0.1.5-gate1] - 2027-01-02
+
+### Added
+- **Ampere A100 Hardware Catalog (`internal/planner/hardware.go`, `validator.go`):** Finalized `A100_SXM4_40G` (`sm_80`, `39.59 GiB`, `nvlink_3`, MIG `1g.5gb`..`7g.40gb`) and added `A100_SXM4_80G` (`sm_80`, `79.25 GiB`, `nvlink_3`/`local_pcie`/`infiniband_ndr`/`roce_v2`, MIG `1g.10gb`..`7g.80gb`, aliases `A100_80G`, `A100_SXM4_80G`, `A100_SXM4_80GB`) with strict `MESH-GUARD-05` non-native FP8/FP4 guards.
+- **Hot-Reconfigure Telemetry Scraper (`internal/telemetry/scraper.go`, `internal/router/router.go`):** Upgraded `Scraper.SyncPools` and `Start` so `POST /admin/v1/reload` and `SIGHUP` immediately hot-reconfigure `scrape_interval_ms`, `scrape_timeout_ms`, `stale_after_ms`, `concurrency_limit`, `enabled`, owned HTTP transport, and slice targets live with zero process restarts, zero goroutine leaks, and zero data races.
+- **Serverless Cold-Start `ResponseHeaderTimeout` Sync (`internal/router/router.go`, `proxy.go`):** Synchronized effective upstream `http.Transport.ResponseHeaderTimeout` to `max(routing.upstream_response_header_timeout_ms, max(pool/slice ttft_timeout_ms))` capped at `300s`, updated dynamically on `Reload()` without breaking active streams on prior transports, while enforcing per-slice `ttft_timeout_ms` on response header waits.
+- **Opt-In `network.allowed_egress_domains` & Anti-DNS-Rebinding Safe Dialer (`internal/planner/schema.go`, `network.go`, `validator.go`, `internal/router/router.go`):** Added fail-closed-empty `network.allowed_egress_domains` enforcing strict lowercase FQDNs (no scheme, path, port, wildcard, whitespace, IP literal, or localhost) and `https://`-only slice endpoints in `MESH-GUARD-10`, backed by dial-time `NewSafeDialContext` blocking metadata/link-local/unspecified IPs (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`, `0.0.0.0/8`, `::`) unconditionally, enforcing `allowed_cidrs`, and dialing verified literal IPs directly while preserving TLS SNI.
+- **Golden Vault Baseline at Boot & `active_vault_sha256` Contract (`cmd/magic-box-mesh/cmd_serve.go`, `internal/recovery/failover.go`, `vault.go`):** Added `--vault <path>` flag to `magic-box-mesh serve` verifying vault integrity and constant-time `mesh_config_sha256` equality fail-closed at boot, and exposed `"active_vault_sha256"` in `RecoveryStatusSnapshot` (`GET /admin/v1/recovery/status` and `GET /admin/v1/state`), populated at boot and updated atomically on `POST /admin/v1/recovery/rollback`.
+- **`llamacpp_prometheus` Resilience (`internal/telemetry/promparse.go`):** Added `llamacpp:n_busy_slots_per_decode` recognition and sanitization for Homebrew `llama-server build 13368` (where `kv_cache_usage_ratio` is absent) without inflating idle `requests_processing 0` counts.
+
 ## [v0.1.4-gate1] - 2027-01-02
 
 ### Added

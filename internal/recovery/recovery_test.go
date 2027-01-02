@@ -384,15 +384,58 @@ func TestTierManager_FailoverAntiFlapHoldAndManualDrill(t *testing.T) {
 		t.Fatalf("ForceFailback must clear ForcedTier and restore primary, got %+v", st)
 	}
 
-	// 8. RecordRollback + StatusSnapshot + MetricsSnapshot.
-	tm.RecordRollback(strings.Repeat("1", 64), strings.Repeat("2", 64), "rollback_test")
+	// 8. RecordRollback + StatusSnapshot + MetricsSnapshot + active_vault_sha256 contract.
+	bootVaultSHA := strings.Repeat("a", 64)
+	tm.SetActiveVaultSHA256(bootVaultSHA)
+	if got := tm.ActiveVaultSHA256(); got != bootVaultSHA {
+		t.Fatalf("ActiveVaultSHA256() = %q, want %q", got, bootVaultSHA)
+	}
+	bootSnap := tm.StatusSnapshot(strings.Repeat("b", 64))
+	if bootSnap.ActiveVaultSHA256 != bootVaultSHA {
+		t.Fatalf("StatusSnapshot().ActiveVaultSHA256 = %q, want %q", bootSnap.ActiveVaultSHA256, bootVaultSHA)
+	}
+
+	rollbackVaultSHA := strings.Repeat("1", 64)
+	tm.RecordRollback(rollbackVaultSHA, strings.Repeat("2", 64), "rollback_test")
 	snap := tm.StatusSnapshot(strings.Repeat("2", 64))
 	if snap.RollbackCount != 1 || snap.LastRollback == nil || snap.LastRollback.Reason != "rollback_test" {
 		t.Fatalf("unexpected rollback status snapshot: %+v", snap)
 	}
+	if snap.ActiveVaultSHA256 != rollbackVaultSHA || tm.ActiveVaultSHA256() != rollbackVaultSHA {
+		t.Fatalf("RecordRollback must update ActiveVaultSHA256 atomically: snap=%q getter=%q want=%q",
+			snap.ActiveVaultSHA256, tm.ActiveVaultSHA256(), rollbackVaultSHA)
+	}
 	metrics := tm.MetricsSnapshot()
 	if metrics.RollbackCount != 1 || len(metrics.Failovers) == 0 || len(metrics.ActiveTiers) != 1 {
 		t.Fatalf("unexpected recovery metrics snapshot: %+v", metrics)
+	}
+}
+
+func TestV015_VerifyGoldenVaultAgainstConfig(t *testing.T) {
+	raw := loadPresetBytes(t, "brev_b300_h100nvl_tiered.yaml")
+	cfg, err := planner.ParseConfig(raw)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	vault, err := CreateGoldenVault(raw, nil, time.Date(2027, 1, 2, 18, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("CreateGoldenVault: %v", err)
+	}
+
+	if err := VerifyGoldenVaultAgainstConfig(vault, cfg); err != nil {
+		t.Fatalf("VerifyGoldenVaultAgainstConfig matching config failed: %v", err)
+	}
+
+	tampered := *vault
+	tampered.ClusterID = "evil-cluster"
+	if err := VerifyGoldenVaultAgainstConfig(&tampered, cfg); !errors.Is(err, ErrVaultTampered) {
+		t.Fatalf("expected ErrVaultTampered for tampered vault, got %v", err)
+	}
+
+	driftedCfg := *cfg
+	driftedCfg.Metadata.Name = "drifted-name"
+	if err := VerifyGoldenVaultAgainstConfig(vault, &driftedCfg); !errors.Is(err, ErrVaultTampered) {
+		t.Fatalf("expected ErrVaultTampered for mismatched mesh_config_sha256, got %v", err)
 	}
 }
 

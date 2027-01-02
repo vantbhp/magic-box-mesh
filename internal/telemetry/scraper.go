@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -42,6 +43,16 @@ func WithHTTPClient(client *http.Client) ScraperOption {
 		cloned.CheckRedirect = blockRedirects
 		s.client = &cloned
 		s.ownedTransport = nil
+		s.customClient = true
+	}
+}
+
+// WithNetworkPolicy configures allowed CIDRs and opt-in egress domains for the
+// scraper's safe dialer to guard /metrics scrapes against DNS rebinding.
+func WithNetworkPolicy(allowedCIDRs, allowedEgressDomains []string) ScraperOption {
+	return func(s *Scraper) {
+		s.allowedCIDRs = slices.Clone(allowedCIDRs)
+		s.allowedEgressDomains = slices.Clone(allowedEgressDomains)
 	}
 }
 
@@ -88,40 +99,16 @@ type sliceEntry struct {
 	lastRollingRate float64
 }
 
-// Scraper periodically scrapes slice Prometheus endpoints, normalizes multi-engine
-// metrics, tracks proxy-observed in-flight counts and latencies, and serves lock-safe
-// telemetry snapshots via MetricsStore.
-type Scraper struct {
+type normalizedTelemetryConfig struct {
 	enabled            bool
 	scrapeInterval     time.Duration
 	scrapeTimeout      time.Duration
 	staleAfter         time.Duration
 	concurrencyLimit   int
 	maxScrapeBodyBytes int64
-
-	client         *http.Client
-	ownedTransport *http.Transport
-	onSnapshot     func(SliceMetricsSnapshot)
-	now            func() time.Time
-
-	mu      sync.RWMutex
-	slices  map[string]*sliceEntry
-	targets []*scrapeTarget
-
-	lifeMu     sync.Mutex
-	started    bool
-	closed     bool
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	runCtx     context.Context
-	runCancel  context.CancelFunc
-	runSem     chan struct{}
-	wg         sync.WaitGroup
-	closeOnce  sync.Once
 }
 
-// NewScraper constructs a Scraper for all slices declared across pools.
-func NewScraper(cfg planner.TelemetryConfig, pools []planner.PoolConfig, opts ...ScraperOption) *Scraper {
+func normalizeTelemetryConfig(cfg planner.TelemetryConfig) normalizedTelemetryConfig {
 	enabled := true
 	if cfg.Enabled != nil {
 		enabled = *cfg.Enabled
@@ -155,47 +142,110 @@ func NewScraper(cfg planner.TelemetryConfig, pools []planner.PoolConfig, opts ..
 		maxBody = DefaultMaxScrapeBodyBytes
 	}
 
-	scrapeInterval := time.Duration(intervalMs) * time.Millisecond
-	scrapeTimeout := time.Duration(timeoutMs) * time.Millisecond
-	staleAfter := time.Duration(staleMs) * time.Millisecond
+	return normalizedTelemetryConfig{
+		enabled:            enabled,
+		scrapeInterval:     time.Duration(intervalMs) * time.Millisecond,
+		scrapeTimeout:      time.Duration(timeoutMs) * time.Millisecond,
+		staleAfter:         time.Duration(staleMs) * time.Millisecond,
+		concurrencyLimit:   concurrency,
+		maxScrapeBodyBytes: maxBody,
+	}
+}
 
+func newOwnedScrapeClient(
+	scrapeTimeout time.Duration,
+	concurrency int,
+	allowedCIDRs []string,
+	allowedEgressDomains []string,
+) (*http.Client, *http.Transport) {
+	baseDialer := &net.Dialer{
+		Timeout:   scrapeTimeout,
+		KeepAlive: 30 * time.Second,
+	}
 	tr := &http.Transport{
-		Proxy: nil,
-		DialContext: (&net.Dialer{
-			Timeout:   scrapeTimeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy:                 nil,
+		DialContext:           planner.NewSafeDialContext(baseDialer, allowedCIDRs, allowedEgressDomains, nil),
 		MaxIdleConns:          concurrency * 2,
 		MaxIdleConnsPerHost:   2,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   scrapeTimeout,
 		ResponseHeaderTimeout: scrapeTimeout,
 	}
+	return &http.Client{
+		Transport:     tr,
+		CheckRedirect: blockRedirects,
+	}, tr
+}
 
+// Scraper periodically scrapes slice Prometheus endpoints, normalizes multi-engine
+// metrics, tracks proxy-observed in-flight counts and latencies, and serves lock-safe
+// telemetry snapshots via MetricsStore.
+type Scraper struct {
+	mu                   sync.RWMutex
+	enabled              bool
+	scrapeInterval       time.Duration
+	scrapeTimeout        time.Duration
+	staleAfter           time.Duration
+	concurrencyLimit     int
+	maxScrapeBodyBytes   int64
+	allowedCIDRs         []string
+	allowedEgressDomains []string
+	transportPolicyDirty bool
+
+	client         *http.Client
+	ownedTransport *http.Transport
+	customClient   bool
+	onSnapshot     func(SliceMetricsSnapshot)
+	now            func() time.Time
+
+	slices  map[string]*sliceEntry
+	targets []*scrapeTarget
+
+	lifeMu       sync.Mutex
+	started      bool
+	closed       bool
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
+	startCtx     context.Context
+	runCtx       context.Context
+	runCancel    context.CancelFunc
+	runSem       chan struct{}
+	loopWG       sync.WaitGroup
+	scrapeOnceWG sync.WaitGroup
+	closeOnce    sync.Once
+}
+
+// NewScraper constructs a Scraper for all slices declared across pools.
+func NewScraper(cfg planner.TelemetryConfig, pools []planner.PoolConfig, opts ...ScraperOption) *Scraper {
+	norm := normalizeTelemetryConfig(cfg)
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 
 	s := &Scraper{
-		enabled:            enabled,
-		scrapeInterval:     scrapeInterval,
-		scrapeTimeout:      scrapeTimeout,
-		staleAfter:         staleAfter,
-		concurrencyLimit:   concurrency,
-		maxScrapeBodyBytes: maxBody,
-		ownedTransport:     tr,
-		client: &http.Client{
-			Transport:     tr,
-			CheckRedirect: blockRedirects,
-		},
-		now:        time.Now,
-		slices:     make(map[string]*sliceEntry),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
+		enabled:            norm.enabled,
+		scrapeInterval:     norm.scrapeInterval,
+		scrapeTimeout:      norm.scrapeTimeout,
+		staleAfter:         norm.staleAfter,
+		concurrencyLimit:   norm.concurrencyLimit,
+		maxScrapeBodyBytes: norm.maxScrapeBodyBytes,
+		now:                time.Now,
+		slices:             make(map[string]*sliceEntry),
+		baseCtx:            baseCtx,
+		baseCancel:         baseCancel,
 	}
 
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
+	}
+
+	if !s.customClient {
+		s.client, s.ownedTransport = newOwnedScrapeClient(
+			norm.scrapeTimeout,
+			norm.concurrencyLimit,
+			s.allowedCIDRs,
+			s.allowedEgressDomains,
+		)
 	}
 
 	// Register all slices deterministically.
@@ -244,43 +294,69 @@ func NewScraper(cfg planner.TelemetryConfig, pools []planner.PoolConfig, opts ..
 }
 
 // Start launches per-slice background scraping goroutines bounded by ConcurrencyLimit.
-// Calling Start more than once or after Close is a no-op.
+// Calling Start more than once or after Close is a no-op. Even when initially disabled,
+// Start records ctx so a subsequent hot-reload enabling telemetry starts loops live.
 func (s *Scraper) Start(ctx context.Context) {
-	if !s.enabled {
-		return
-	}
-
 	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
 	if s.closed || s.started {
-		s.lifeMu.Unlock()
 		return
 	}
 	s.started = true
+	s.startCtx = ctx
+	s.startLoopsLocked(ctx)
+}
 
-	runCtx, cancel := context.WithCancel(ctx)
-	s.runCtx = runCtx
-	s.runCancel = cancel
-	sem := make(chan struct{}, s.concurrencyLimit)
-	s.runSem = sem
+func (s *Scraper) startLoopsLocked(parentCtx context.Context) {
+	if s.closed || !s.started || parentCtx == nil {
+		return
+	}
 	s.mu.RLock()
+	enabled := s.enabled
+	interval := s.scrapeInterval
+	concurrency := s.concurrencyLimit
 	targets := make([]*scrapeTarget, len(s.targets))
 	copy(targets, s.targets)
 	s.mu.RUnlock()
+
+	if !enabled || len(targets) == 0 {
+		return
+	}
+
+	runCtx, cancel := context.WithCancel(parentCtx)
+	s.runCtx = runCtx
+	s.runCancel = cancel
+	sem := make(chan struct{}, concurrency)
+	s.runSem = sem
 	targetCount := len(targets)
 
 	for i, target := range targets {
-		s.wg.Add(1)
-		jitter := computeStartupJitter(i, targetCount, s.scrapeInterval)
+		s.loopWG.Add(1)
+		jitter := computeStartupJitter(i, targetCount, interval)
 		go func(t *scrapeTarget, initialDelay time.Duration) {
-			defer s.wg.Done()
-			s.runTargetLoop(runCtx, t, initialDelay, sem)
+			defer s.loopWG.Done()
+			s.runTargetLoop(runCtx, t, initialDelay, sem, interval)
 		}(target, jitter)
 	}
-	s.lifeMu.Unlock()
 }
 
-// SyncPools registers any newly added slices from a hot-reloaded config without
-// disturbing existing slices' in-flight counters or active scrape loops.
+// SyncNetworkPolicy updates the allowed CIDRs and opt-in egress domains applied by
+// the scraper's owned safe dialer on subsequent reloads or scrapes.
+func (s *Scraper) SyncNetworkPolicy(allowedCIDRs, allowedEgressDomains []string) {
+	s.mu.Lock()
+	changed := !slices.Equal(s.allowedCIDRs, allowedCIDRs) ||
+		!slices.Equal(s.allowedEgressDomains, allowedEgressDomains)
+	if changed {
+		s.allowedCIDRs = slices.Clone(allowedCIDRs)
+		s.allowedEgressDomains = slices.Clone(allowedEgressDomains)
+		s.transportPolicyDirty = true
+	}
+	s.mu.Unlock()
+}
+
+// SyncPools hot-reconfigures scraper timing, concurrency, enabled flag, owned HTTP
+// transport, and active slice targets from a reloaded config without disturbing
+// surviving slices' in-flight counters or leaking background goroutines.
 func (s *Scraper) SyncPools(cfg planner.TelemetryConfig, pools []planner.PoolConfig) {
 	s.lifeMu.Lock()
 	defer s.lifeMu.Unlock()
@@ -288,24 +364,67 @@ func (s *Scraper) SyncPools(cfg planner.TelemetryConfig, pools []planner.PoolCon
 		return
 	}
 
+	// Cancel previous generation of target loops and wait for clean exit before swapping.
+	if s.runCancel != nil {
+		s.runCancel()
+		s.runCancel = nil
+		s.runCtx = nil
+		s.runSem = nil
+	}
+	s.loopWG.Wait()
+
+	norm := normalizeTelemetryConfig(cfg)
+
+	var oldTransport *http.Transport
 	s.mu.Lock()
-	existingTargets := make(map[string]bool, len(s.targets))
-	for _, t := range s.targets {
-		existingTargets[t.sliceID] = true
+	rebuildTransport := !s.customClient && (s.ownedTransport == nil ||
+		s.scrapeTimeout != norm.scrapeTimeout ||
+		s.concurrencyLimit != norm.concurrencyLimit ||
+		s.transportPolicyDirty)
+
+	s.enabled = norm.enabled
+	s.scrapeInterval = norm.scrapeInterval
+	s.scrapeTimeout = norm.scrapeTimeout
+	s.staleAfter = norm.staleAfter
+	s.concurrencyLimit = norm.concurrencyLimit
+	s.maxScrapeBodyBytes = norm.maxScrapeBodyBytes
+
+	if rebuildTransport {
+		oldTransport = s.ownedTransport
+		s.client, s.ownedTransport = newOwnedScrapeClient(
+			norm.scrapeTimeout,
+			norm.concurrencyLimit,
+			s.allowedCIDRs,
+			s.allowedEgressDomains,
+		)
+		s.transportPolicyDirty = false
 	}
 
-	var newTargets []*scrapeTarget
+	nextSlices := make(map[string]*sliceEntry)
+	var nextTargets []*scrapeTarget
+	seenSlices := make(map[string]bool)
+
 	for _, pool := range pools {
 		modelFilter := pool.UpstreamModelID
 		if modelFilter == "" {
 			modelFilter = pool.ModelID
 		}
 		for _, sl := range pool.Slices {
+			if sl.SliceID == "" || seenSlices[sl.SliceID] {
+				continue
+			}
+			seenSlices[sl.SliceID] = true
+
 			adapter := sl.TelemetryAdapter
 			if adapter == "" {
 				adapter = planner.AdapterPassiveOnly
 			}
-			if _, exists := s.slices[sl.SliceID]; !exists {
+			if existing, exists := s.slices[sl.SliceID]; exists {
+				existing.adapter = adapter
+				existing.snap.PoolID = pool.PoolID
+				existing.snap.Adapter = adapter
+				nextSlices[sl.SliceID] = existing
+			} else {
 				entry := &sliceEntry{
 					adapter:         adapter,
 					snap:            newEmptySnapshot(sl.SliceID, pool.PoolID, adapter),
@@ -314,14 +433,13 @@ func (s *Scraper) SyncPools(cfg planner.TelemetryConfig, pools []planner.PoolCon
 				if sl.ResidencyPolicy == planner.ResidencyWarmStandbyL1 || sl.ResidencyPolicy == planner.ResidencyColdStandbyL2 {
 					entry.sleeping.Store(true)
 				}
-				s.slices[sl.SliceID] = entry
+				nextSlices[sl.SliceID] = entry
 			}
-			if adapter == planner.AdapterPassiveOnly || existingTargets[sl.SliceID] {
+			if adapter == planner.AdapterPassiveOnly {
 				continue
 			}
-			existingTargets[sl.SliceID] = true
 			override := resolveMetricOverride(cfg.Adapters, sl.SliceID, pool.PoolID, adapter)
-			t := &scrapeTarget{
+			nextTargets = append(nextTargets, &scrapeTarget{
 				sliceID:     sl.SliceID,
 				poolID:      pool.PoolID,
 				adapter:     adapter,
@@ -329,24 +447,22 @@ func (s *Scraper) SyncPools(cfg planner.TelemetryConfig, pools []planner.PoolCon
 				apiKeyEnv:   sl.APIKeyEnv,
 				modelFilter: modelFilter,
 				override:    override,
-			}
-			s.targets = append(s.targets, t)
-			newTargets = append(newTargets, t)
+			})
 		}
 	}
-	sort.Slice(s.targets, func(i, j int) bool {
-		return s.targets[i].sliceID < s.targets[j].sliceID
+	sort.Slice(nextTargets, func(i, j int) bool {
+		return nextTargets[i].sliceID < nextTargets[j].sliceID
 	})
+	s.slices = nextSlices
+	s.targets = nextTargets
 	s.mu.Unlock()
 
-	if s.enabled && s.started && s.runCtx != nil && s.runSem != nil {
-		for _, target := range newTargets {
-			s.wg.Add(1)
-			go func(t *scrapeTarget) {
-				defer s.wg.Done()
-				s.runTargetLoop(s.runCtx, t, 0, s.runSem)
-			}(target)
-		}
+	if oldTransport != nil {
+		oldTransport.CloseIdleConnections()
+	}
+
+	if s.started {
+		s.startLoopsLocked(s.startCtx)
 	}
 }
 
@@ -355,6 +471,7 @@ func (s *Scraper) runTargetLoop(
 	target *scrapeTarget,
 	initialDelay time.Duration,
 	sem chan struct{},
+	interval time.Duration,
 ) {
 	if initialDelay > 0 {
 		timer := time.NewTimer(initialDelay)
@@ -371,7 +488,7 @@ func (s *Scraper) runTargetLoop(
 
 	s.scrapeWithSem(ctx, target, sem)
 
-	ticker := time.NewTicker(s.scrapeInterval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -400,25 +517,23 @@ func (s *Scraper) scrapeWithSem(ctx context.Context, target *scrapeTarget, sem c
 
 // ScrapeOnce executes one bounded concurrent scrape pass across all active slices.
 func (s *Scraper) ScrapeOnce(ctx context.Context) {
-	if !s.enabled {
-		return
-	}
-
 	// TRAP-10: Guard wg.Add(1) under lifeMu so Close() can never race ScrapeOnce.
 	s.lifeMu.Lock()
 	if s.closed {
 		s.lifeMu.Unlock()
 		return
 	}
-	s.wg.Add(1)
+	s.scrapeOnceWG.Add(1)
 	s.lifeMu.Unlock()
-	defer s.wg.Done()
+	defer s.scrapeOnceWG.Done()
 
 	s.mu.RLock()
+	enabled := s.enabled
+	concurrency := s.concurrencyLimit
 	targets := make([]*scrapeTarget, len(s.targets))
 	copy(targets, s.targets)
 	s.mu.RUnlock()
-	if len(targets) == 0 {
+	if !enabled || len(targets) == 0 {
 		return
 	}
 
@@ -428,7 +543,7 @@ func (s *Scraper) ScrapeOnce(ctx context.Context) {
 	stopCancel := context.AfterFunc(s.baseCtx, cancel)
 	defer stopCancel()
 
-	sem := make(chan struct{}, s.concurrencyLimit)
+	sem := make(chan struct{}, concurrency)
 	var localWG sync.WaitGroup
 	for _, target := range targets {
 		localWG.Add(1)
@@ -447,16 +562,23 @@ func (s *Scraper) Close() error {
 		s.lifeMu.Lock()
 		s.closed = true
 		runCancel := s.runCancel
+		s.runCancel = nil
+		s.runCtx = nil
+		s.runSem = nil
 		s.lifeMu.Unlock()
 
 		if runCancel != nil {
 			runCancel()
 		}
 		s.baseCancel()
-		s.wg.Wait()
+		s.loopWG.Wait()
+		s.scrapeOnceWG.Wait()
 
-		if s.ownedTransport != nil {
-			s.ownedTransport.CloseIdleConnections()
+		s.mu.RLock()
+		tr := s.ownedTransport
+		s.mu.RUnlock()
+		if tr != nil {
+			tr.CloseIdleConnections()
 		}
 	})
 	return nil
@@ -685,7 +807,13 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target *scrapeTarget) {
 		return
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, s.scrapeTimeout)
+	s.mu.RLock()
+	scrapeTimeout := s.scrapeTimeout
+	client := s.client
+	maxBody := s.maxScrapeBodyBytes
+	s.mu.RUnlock()
+
+	reqCtx, cancel := context.WithTimeout(ctx, scrapeTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target.metricsURL, nil)
@@ -700,8 +828,11 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target *scrapeTarget) {
 		}
 	}
 
-	resp, err := s.client.Do(req) // #nosec G107,G704 -- endpoint URLs are operator-validated in planner with redirects disabled.
+	resp, err := client.Do(req) // #nosec G107,G704 -- endpoint URLs are operator-validated in planner with redirects disabled.
 	if err != nil {
+		if ctx.Err() != nil || s.baseCtx.Err() != nil {
+			return
+		}
 		s.recordFailure(target, fmt.Sprintf("scrape failed: %v", err), false)
 		return
 	}
@@ -737,9 +868,12 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target *scrapeTarget) {
 		target.adapter,
 		target.modelFilter,
 		target.override,
-		s.maxScrapeBodyBytes,
+		maxBody,
 	)
 	if parseErr != nil {
+		if ctx.Err() != nil || s.baseCtx.Err() != nil {
+			return
+		}
 		s.recordFailure(target, fmt.Sprintf("read metrics body: %v", parseErr), false)
 		return
 	}
@@ -749,12 +883,8 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target *scrapeTarget) {
 	s.mu.Lock()
 	entry, ok := s.slices[target.sliceID]
 	if !ok {
-		entry = &sliceEntry{
-			adapter:         target.adapter,
-			snap:            newEmptySnapshot(target.sliceID, target.poolID, target.adapter),
-			lastRollingRate: -1.0,
-		}
-		s.slices[target.sliceID] = entry
+		s.mu.Unlock()
+		return
 	}
 	if entry.sleeping.Load() {
 		s.mu.Unlock()
@@ -844,12 +974,8 @@ func (s *Scraper) recordFailure(target *scrapeTarget, errMsg string, resetToPass
 	s.mu.Lock()
 	entry, ok := s.slices[target.sliceID]
 	if !ok {
-		entry = &sliceEntry{
-			adapter:         target.adapter,
-			snap:            newEmptySnapshot(target.sliceID, target.poolID, target.adapter),
-			lastRollingRate: -1.0,
-		}
-		s.slices[target.sliceID] = entry
+		s.mu.Unlock()
+		return
 	}
 	if entry.sleeping.Load() {
 		s.mu.Unlock()

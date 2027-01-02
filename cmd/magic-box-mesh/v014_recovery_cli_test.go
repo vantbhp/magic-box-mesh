@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -13,8 +14,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/vantbhp/magic-box-mesh/internal/recovery"
+	"github.com/vantbhp/magic-box-mesh/internal/testutil"
 )
 
 func TestV014_RecoveryCLISnapshotVerifyAndRollback(t *testing.T) {
@@ -206,5 +209,180 @@ func TestV014_RecoveryCLISnapshotVerifyAndRollback(t *testing.T) {
 	rbEnv := decodeJSONEnvelope(t, out)
 	if rbEnv.Command != "recovery rollback" || rbEnv.Status != statusPass {
 		t.Fatalf("unexpected rollback envelope: %+v", rbEnv)
+	}
+}
+
+func TestV015_ServeWithGoldenVaultBaselineBootAndRollback(t *testing.T) {
+	ctx := context.Background()
+	sim := testutil.NewSimBackend(testutil.SimKnobs{
+		NodeID:      "node-sim-b300",
+		Vendor:      "nvidia",
+		ModelName:   "cli-smoke-model",
+		MetricsMode: testutil.MetricsSGLang,
+	})
+	defer sim.Close()
+
+	tmpDir := t.TempDir()
+	meshPath := writeLoopbackTestMeshYAML(t, tmpDir, sim.URL(), "127.0.0.1:18080", "127.0.0.1:19090", true, false)
+	vaultPath := filepath.Join(tmpDir, "boot.vault.json")
+
+	// Seal Golden Vault matching meshPath.
+	code, out, errOut := runCLI(ctx, "recovery", "snapshot", "--mesh", meshPath, "--out", vaultPath, "--json")
+	if code != exitOK {
+		t.Fatalf("recovery snapshot failed: exit=%d out=%s err=%s", code, out, errOut)
+	}
+	bootVault, err := recovery.LoadGoldenVault(vaultPath)
+	if err != nil {
+		t.Fatalf("LoadGoldenVault: %v", err)
+	}
+
+	// 1. Tampered --vault MUST fail closed at boot (exit 1).
+	tamperedPath := filepath.Join(tmpDir, "tampered.vault.json")
+	rawVault, _ := os.ReadFile(vaultPath)
+	_ = os.WriteFile(tamperedPath, []byte(strings.Replace(string(rawVault), "cli-serve-smoke-01", "evil-cluster", 1)), 0o600)
+	if exitCode, _, stderrStr := runCLI(ctx, "serve", "--mesh", meshPath, "--vault", tamperedPath, "--listen", "127.0.0.1:0", "--admin-listen", "127.0.0.1:0"); exitCode != exitError {
+		t.Fatalf("serve with tampered --vault exit = %d, want 1 (stderr=%s)", exitCode, stderrStr)
+	}
+
+	// 2. Mismatched mesh_config_sha256 (valid vault from a different mesh.yaml) MUST fail closed at boot (exit 1).
+	otherDir := t.TempDir()
+	otherMeshPath := writeLoopbackTestMeshYAML(t, otherDir, sim.URL(), "127.0.0.1:18080", "127.0.0.1:19090", true, false)
+	rawOther, _ := os.ReadFile(otherMeshPath)
+	_ = os.WriteFile(otherMeshPath, []byte(strings.Replace(string(rawOther), "priority: 10", "priority: 25", 1)), 0o600)
+	otherVaultPath := filepath.Join(otherDir, "other.vault.json")
+	if snapCode, _, snapErr := runCLI(ctx, "recovery", "snapshot", "--mesh", otherMeshPath, "--out", otherVaultPath, "--json"); snapCode != exitOK {
+		t.Fatalf("snapshot otherMesh failed: %s", snapErr)
+	}
+	otherVault, err := recovery.LoadGoldenVault(otherVaultPath)
+	if err != nil {
+		t.Fatalf("LoadGoldenVault(other): %v", err)
+	}
+	if exitCode, _, stderrStr := runCLI(ctx, "serve", "--mesh", meshPath, "--vault", otherVaultPath, "--listen", "127.0.0.1:0", "--admin-listen", "127.0.0.1:0"); exitCode != exitError {
+		t.Fatalf("serve with mismatched --vault exit = %d, want 1 (stderr=%s)", exitCode, stderrStr)
+	}
+
+	// 3. Valid --vault boots cleanly and immediately exposes active_vault_sha256 on /admin/v1/recovery/status and /admin/v1/state.
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	defer cancelServe()
+
+	type boundAddrs struct{ dataAddr, adminAddr string }
+	readyCh := make(chan boundAddrs, 1)
+	doneCh := make(chan int, 1)
+	var stdoutBuf, stderrBuf bytes.Buffer
+	go func() {
+		doneCh <- runServe(
+			serveCtx,
+			[]string{
+				"--mesh", meshPath,
+				"--vault", vaultPath,
+				"--listen", "127.0.0.1:0",
+				"--admin-listen", "127.0.0.1:0",
+				"--log-format", "json",
+			},
+			&stdoutBuf,
+			&stderrBuf,
+			&serveHooks{
+				onReady: func(dataAddr, adminAddr string) {
+					readyCh <- boundAddrs{dataAddr: dataAddr, adminAddr: adminAddr}
+				},
+			},
+		)
+	}()
+
+	var addrs boundAddrs
+	select {
+	case addrs = <-readyCh:
+	case exitCode := <-doneCh:
+		t.Fatalf("serve --vault exited prematurely: code=%d stderr=%s", exitCode, stderrBuf.String())
+	case <-time.After(5 * time.Second):
+		cancelServe()
+		t.Fatalf("timed out waiting for serve --vault readiness: stderr=%s", stderrBuf.String())
+	}
+
+	adminBase := "http://" + addrs.adminAddr
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	getRecoveryStatus := func() recovery.RecoveryStatusSnapshot {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, adminBase+"/admin/v1/recovery/status", nil)
+		resp, reqErr := client.Do(req)
+		if reqErr != nil {
+			t.Fatalf("GET /admin/v1/recovery/status: %v", reqErr)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /admin/v1/recovery/status = %d, want 200", resp.StatusCode)
+		}
+		var snap recovery.RecoveryStatusSnapshot
+		if decErr := json.NewDecoder(resp.Body).Decode(&snap); decErr != nil {
+			t.Fatalf("decode recovery status: %v", decErr)
+		}
+		return snap
+	}
+
+	bootStatus := getRecoveryStatus()
+	if bootStatus.ActiveVaultSHA256 != bootVault.VaultSHA256 {
+		cancelServe()
+		<-doneCh
+		t.Fatalf("boot active_vault_sha256 = %q, want %q", bootStatus.ActiveVaultSHA256, bootVault.VaultSHA256)
+	}
+	if bootStatus.MeshConfigSHA256 != bootVault.MeshConfigSHA256 {
+		cancelServe()
+		<-doneCh
+		t.Fatalf("boot mesh_config_sha256 = %q, want %q", bootStatus.MeshConfigSHA256, bootVault.MeshConfigSHA256)
+	}
+
+	// Verify /admin/v1/state embeds active_vault_sha256 cleanly.
+	stReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, adminBase+"/admin/v1/state", nil)
+	stResp, err := client.Do(stReq)
+	if err != nil {
+		cancelServe()
+		<-doneCh
+		t.Fatalf("GET /admin/v1/state: %v", err)
+	}
+	var stateResp struct {
+		Recovery *recovery.RecoveryStatusSnapshot `json:"recovery"`
+	}
+	_ = json.NewDecoder(stResp.Body).Decode(&stateResp)
+	_ = stResp.Body.Close()
+	if stateResp.Recovery == nil || stateResp.Recovery.ActiveVaultSHA256 != bootVault.VaultSHA256 {
+		cancelServe()
+		<-doneCh
+		t.Fatalf("GET /admin/v1/state recovery.active_vault_sha256 = %+v, want %q", stateResp.Recovery, bootVault.VaultSHA256)
+	}
+
+	// 4. POST /admin/v1/recovery/rollback to otherVault atomically updates active_vault_sha256!
+	otherVaultBytes, _ := os.ReadFile(otherVaultPath)
+	rbReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, adminBase+"/admin/v1/recovery/rollback", bytes.NewReader(otherVaultBytes))
+	rbReq.Header.Set("Content-Type", "application/json")
+	rbResp, err := client.Do(rbReq)
+	if err != nil {
+		cancelServe()
+		<-doneCh
+		t.Fatalf("POST /admin/v1/recovery/rollback: %v", err)
+	}
+	rbBody, _ := io.ReadAll(rbResp.Body)
+	_ = rbResp.Body.Close()
+	if rbResp.StatusCode != http.StatusOK {
+		cancelServe()
+		<-doneCh
+		t.Fatalf("POST /admin/v1/recovery/rollback = %d (%s), want 200", rbResp.StatusCode, string(rbBody))
+	}
+
+	afterStatus := getRecoveryStatus()
+	if afterStatus.ActiveVaultSHA256 != otherVault.VaultSHA256 {
+		cancelServe()
+		<-doneCh
+		t.Fatalf("post-rollback active_vault_sha256 = %q, want %q", afterStatus.ActiveVaultSHA256, otherVault.VaultSHA256)
+	}
+	if afterStatus.RollbackCount != 1 {
+		cancelServe()
+		<-doneCh
+		t.Fatalf("post-rollback rollback_count = %d, want 1", afterStatus.RollbackCount)
+	}
+
+	cancelServe()
+	if exitCode := <-doneCh; exitCode != exitOK {
+		t.Fatalf("serve --vault graceful shutdown exit = %d, want 0 (stderr=%s)", exitCode, stderrBuf.String())
 	}
 }

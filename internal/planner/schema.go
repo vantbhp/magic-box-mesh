@@ -253,18 +253,19 @@ type MetadataConfig struct {
 
 // NetworkConfig defines data/admin bind surfaces, Tailnet rules, SSH settings, and bearer auth env vars.
 type NetworkConfig struct {
-	Mode               NetworkMode      `yaml:"mode" json:"mode"`
-	ListenDataPlane    string           `yaml:"listen_data_plane" json:"listen_data_plane"`
-	ListenAdmin        string           `yaml:"listen_admin" json:"listen_admin"`
-	RequirePrivateBind *bool            `yaml:"require_private_bind,omitempty" json:"require_private_bind,omitempty"`
-	AllowPublicBind    bool             `yaml:"allow_public_bind,omitempty" json:"allow_public_bind,omitempty"`
-	AllowPrivateAdmin  bool             `yaml:"allow_private_admin,omitempty" json:"allow_private_admin,omitempty"`
-	AllowPublicAdmin   bool             `yaml:"allow_public_admin,omitempty" json:"allow_public_admin,omitempty"`
-	ExposeDebugHeaders bool             `yaml:"expose_debug_headers,omitempty" json:"expose_debug_headers,omitempty"`
-	AllowedCIDRs       []string         `yaml:"allowed_cidrs,omitempty" json:"allowed_cidrs,omitempty"`
-	Tailscale          *TailscaleConfig `yaml:"tailscale,omitempty" json:"tailscale,omitempty"`
-	SSH                *SSHConfig       `yaml:"ssh,omitempty" json:"ssh,omitempty"`
-	Auth               *AuthConfig      `yaml:"auth,omitempty" json:"auth,omitempty"`
+	Mode                 NetworkMode      `yaml:"mode" json:"mode"`
+	ListenDataPlane      string           `yaml:"listen_data_plane" json:"listen_data_plane"`
+	ListenAdmin          string           `yaml:"listen_admin" json:"listen_admin"`
+	RequirePrivateBind   *bool            `yaml:"require_private_bind,omitempty" json:"require_private_bind,omitempty"`
+	AllowPublicBind      bool             `yaml:"allow_public_bind,omitempty" json:"allow_public_bind,omitempty"`
+	AllowPrivateAdmin    bool             `yaml:"allow_private_admin,omitempty" json:"allow_private_admin,omitempty"`
+	AllowPublicAdmin     bool             `yaml:"allow_public_admin,omitempty" json:"allow_public_admin,omitempty"`
+	ExposeDebugHeaders   bool             `yaml:"expose_debug_headers,omitempty" json:"expose_debug_headers,omitempty"`
+	AllowedCIDRs         []string         `yaml:"allowed_cidrs,omitempty" json:"allowed_cidrs,omitempty"`
+	AllowedEgressDomains []string         `yaml:"allowed_egress_domains,omitempty" json:"allowed_egress_domains,omitempty"`
+	Tailscale            *TailscaleConfig `yaml:"tailscale,omitempty" json:"tailscale,omitempty"`
+	SSH                  *SSHConfig       `yaml:"ssh,omitempty" json:"ssh,omitempty"`
+	Auth                 *AuthConfig      `yaml:"auth,omitempty" json:"auth,omitempty"`
 }
 
 // TailscaleConfig configures Tailnet CGNAT CIDR and ACL tag expectations.

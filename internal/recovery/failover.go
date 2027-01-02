@@ -107,6 +107,7 @@ type RollbackEvent struct {
 // RecoveryStatusSnapshot is the JSON payload exposed on GET /admin/v1/recovery/status.
 type RecoveryStatusSnapshot struct {
 	MeshConfigSHA256  string                         `json:"mesh_config_sha256"`
+	ActiveVaultSHA256 string                         `json:"active_vault_sha256,omitempty"`
 	FailbackHoldSec   int                            `json:"failback_hold_sec"`
 	RollbackCount     int64                          `json:"rollback_count"`
 	LastRollback      *RollbackEvent                 `json:"last_rollback,omitempty"`
@@ -151,6 +152,7 @@ type TierManager struct {
 	mu                sync.Mutex
 	holdSec           int
 	strictModels      bool
+	activeVaultSHA256 string
 	models            map[string]*ModelRecoveryStatus
 	failoverTotals    map[failoverMetricKey]int64
 	rollbackCount     int64
@@ -398,15 +400,32 @@ func (tm *TierManager) ModelStatus(modelID string) (ModelRecoveryStatus, bool) {
 	return *st, true
 }
 
-// RecordRollback increments the rollback counter and records the latest Golden Vault rollback.
+// SetActiveVaultSHA256 records the verified Golden Vault SHA-256 baseline active on the router.
+func (tm *TierManager) SetActiveVaultSHA256(vaultSHA string) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	tm.activeVaultSHA256 = strings.ToLower(strings.TrimSpace(vaultSHA))
+}
+
+// ActiveVaultSHA256 returns the currently active verified Golden Vault SHA-256 digest.
+func (tm *TierManager) ActiveVaultSHA256() string {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	return tm.activeVaultSHA256
+}
+
+// RecordRollback increments the rollback counter, updates the active vault SHA-256
+// atomically, and records the latest Golden Vault rollback.
 func (tm *TierManager) RecordRollback(vaultSHA, meshSHA, reason string) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
+	vaultSHA = strings.ToLower(strings.TrimSpace(vaultSHA))
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "golden vault rollback"
 	}
+	tm.activeVaultSHA256 = vaultSHA
 	tm.rollbackCount++
 	tm.lastRollback = &RollbackEvent{
 		VaultSHA256:      vaultSHA,
@@ -439,6 +458,7 @@ func (tm *TierManager) StatusSnapshot(meshConfigSHA string) RecoveryStatusSnapsh
 
 	return RecoveryStatusSnapshot{
 		MeshConfigSHA256:  meshConfigSHA,
+		ActiveVaultSHA256: tm.activeVaultSHA256,
 		FailbackHoldSec:   tm.holdSec,
 		RollbackCount:     tm.rollbackCount,
 		LastRollback:      lastRB,

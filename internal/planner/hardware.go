@@ -24,7 +24,47 @@ func makeNVIDIAMIGProfiles(
 }
 
 var hardwareCatalog = map[string]HardwareProfile{
-	// NVIDIA Hopper & Blackwell (verified against cuda-magic-box/src/cuda_box/hardware/profiles.py)
+	// NVIDIA Ampere, Hopper & Blackwell (verified against cuda-magic-box/src/cuda_box/hardware/profiles.py)
+	"A100_SXM4_40G": {
+		SKU:                  "A100_SXM4_40G",
+		Vendor:               VendorNVIDIA,
+		Hypervisor:           HypervisorCUDA,
+		Arch:                 "sm_80",
+		HBMGiBPerAccelerator: 39.59,
+		NativeFP8:            false,
+		NativeNVFP4:          false,
+		NativeMXFP4:          false,
+		NativeMXFP8:          false,
+		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig", "nvidia_static_colocated"},
+		SupportedInterconnects: []string{
+			"nvlink_3", "local_pcie", "infiniband_ndr", "roce_v2",
+		},
+		PatchKillSwitchEnv: "CUDA_BOX_USE_PATCH",
+		MIGProfiles: makeNVIDIAMIGProfiles(
+			"1g.5gb", "1g.10gb", "2g.10gb", "3g.20gb", "4g.20gb", "7g.40gb",
+			4.75, 39.59,
+		),
+	},
+	"A100_SXM4_80G": {
+		SKU:                  "A100_SXM4_80G",
+		Vendor:               VendorNVIDIA,
+		Hypervisor:           HypervisorCUDA,
+		Arch:                 "sm_80",
+		HBMGiBPerAccelerator: 79.25,
+		NativeFP8:            false,
+		NativeNVFP4:          false,
+		NativeMXFP4:          false,
+		NativeMXFP8:          false,
+		SupportedSliceKinds:  []string{"nvidia_exclusive", "nvidia_mig", "nvidia_mps", "nvidia_mps_on_mig", "nvidia_static_colocated"},
+		SupportedInterconnects: []string{
+			"nvlink_3", "local_pcie", "infiniband_ndr", "roce_v2",
+		},
+		PatchKillSwitchEnv: "CUDA_BOX_USE_PATCH",
+		MIGProfiles: makeNVIDIAMIGProfiles(
+			"1g.10gb", "1g.20gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb",
+			9.50, 79.25,
+		),
+	},
 	"H100_SXM": {
 		SKU:                  "H100_SXM",
 		Vendor:               VendorNVIDIA,
@@ -440,6 +480,13 @@ var hardwareCatalog = map[string]HardwareProfile{
 }
 
 var skuAliases = map[string]string{
+	"A100":                   "A100_SXM4_40G",
+	"A100_40G":               "A100_SXM4_40G",
+	"A100_SXM4_40G":          "A100_SXM4_40G",
+	"A100_SXM4_40GB":         "A100_SXM4_40G",
+	"A100_80G":               "A100_SXM4_80G",
+	"A100_SXM4_80G":          "A100_SXM4_80G",
+	"A100_SXM4_80GB":         "A100_SXM4_80G",
 	"H100":                   "H100_SXM",
 	"H100_SXM":               "H100_SXM",
 	"H100SXM":                "H100_SXM",

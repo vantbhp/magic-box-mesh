@@ -25,6 +25,7 @@ import (
 const (
 	defaultConnectTimeoutMs    = 2000
 	defaultRespHeaderTimeoutMs = 15000
+	maxRespHeaderTimeoutMs     = 300000
 	defaultDownstreamWriteMs   = 15000
 	defaultTTFTTimeoutMs       = 30000
 	defaultTBTTimeoutMs        = 5000
@@ -49,6 +50,68 @@ type proxyStatsCounters struct {
 	shed429Batch        atomic.Int64
 }
 
+type transportSpec struct {
+	connectTimeout       time.Duration
+	respHeaderTimeout    time.Duration
+	allowedCIDRs         []string
+	allowedEgressDomains []string
+}
+
+func (a transportSpec) equal(b transportSpec) bool {
+	return a.connectTimeout == b.connectTimeout &&
+		a.respHeaderTimeout == b.respHeaderTimeout &&
+		slices.Equal(a.allowedCIDRs, b.allowedCIDRs) &&
+		slices.Equal(a.allowedEgressDomains, b.allowedEgressDomains)
+}
+
+func effectiveConnectTimeout(cfg *planner.MeshConfig) time.Duration {
+	connectMs := defaultConnectTimeoutMs
+	if cfg != nil && cfg.Routing.UpstreamConnectTimeoutMs > 0 {
+		connectMs = cfg.Routing.UpstreamConnectTimeoutMs
+	}
+	return time.Duration(connectMs) * time.Millisecond
+}
+
+// effectiveResponseHeaderTimeout synchronizes the upstream http.Transport
+// ResponseHeaderTimeout with the maximum configured pool or slice TTFT timeout
+// (e.g. serverless GPU 0->1 cold-start), bounded at 300s (300000ms).
+func effectiveResponseHeaderTimeout(cfg *planner.MeshConfig) time.Duration {
+	headerMs := defaultRespHeaderTimeoutMs
+	if cfg != nil && cfg.Routing.UpstreamResponseHeaderTimeoutMs > 0 {
+		headerMs = cfg.Routing.UpstreamResponseHeaderTimeoutMs
+	}
+	if cfg != nil {
+		for _, p := range cfg.Pools {
+			if p.TTFTTimeoutMs > headerMs {
+				headerMs = p.TTFTTimeoutMs
+			}
+			for _, sl := range p.Slices {
+				if sl.TTFTTimeoutMs > headerMs {
+					headerMs = sl.TTFTTimeoutMs
+				}
+			}
+		}
+	}
+	if headerMs > maxRespHeaderTimeoutMs {
+		headerMs = maxRespHeaderTimeoutMs
+	}
+	return time.Duration(headerMs) * time.Millisecond
+}
+
+func buildTransportSpec(cfg *planner.MeshConfig) transportSpec {
+	var cidrs, egress []string
+	if cfg != nil {
+		cidrs = slices.Clone(cfg.Network.AllowedCIDRs)
+		egress = slices.Clone(cfg.Network.AllowedEgressDomains)
+	}
+	return transportSpec{
+		connectTimeout:       effectiveConnectTimeout(cfg),
+		respHeaderTimeout:    effectiveResponseHeaderTimeout(cfg),
+		allowedCIDRs:         cidrs,
+		allowedEgressDomains: egress,
+	}
+}
+
 // routingSnapshot is an immutable snapshot of the active MeshConfig and all
 // pre-built routing lookup tables. Hot-reload swaps the atomic.Pointer atomically
 // so in-flight SSE streams finish on their original snapshot with zero races.
@@ -65,6 +128,9 @@ type routingSnapshot struct {
 	sliceAdapters    map[string]planner.TelemetryAdapter
 	allSliceIDs      []string
 	sortedModels     []planner.ModelConfig
+	transportMeta    transportSpec
+	transport        *http.Transport
+	httpClient       *http.Client
 }
 
 type breakerSyncer interface {
@@ -78,6 +144,10 @@ type breakerSyncer interface {
 
 type telemetrySyncer interface {
 	SyncPools(cfg planner.TelemetryConfig, pools []planner.PoolConfig)
+}
+
+type telemetryNetworkSyncer interface {
+	SyncNetworkPolicy(allowedCIDRs, allowedEgressDomains []string)
 }
 
 type canarySyncer interface {
@@ -100,8 +170,9 @@ type meshRouter struct {
 	residency          *ResidencyManager
 	onSliceSleepChange func(sliceID string, sleeping bool)
 	prefix             PrefixIndex
-	httpClient         *http.Client
-	transport          *http.Transport
+	baseTransport      *http.Transport
+	lookupIPAddr       planner.LookupIPAddrFunc
+	retiredTransports  []*http.Transport
 	clock              func() time.Time
 	randIntN           func(int) int
 	envLookup          func(string) (string, bool)
@@ -182,35 +253,11 @@ func NewRouter(deps Dependencies) (Router, error) {
 		)
 	}
 
-	var tr *http.Transport
+	var baseTr *http.Transport
 	if deps.Transport != nil {
-		tr = deps.Transport.Clone()
-		tr.DisableCompression = true
-	} else {
-		connectMs := cfg.Routing.UpstreamConnectTimeoutMs
-		if connectMs <= 0 {
-			connectMs = defaultConnectTimeoutMs
-		}
-		headerMs := cfg.Routing.UpstreamResponseHeaderTimeoutMs
-		if headerMs <= 0 {
-			headerMs = defaultRespHeaderTimeoutMs
-		}
-		tr = &http.Transport{
-			Proxy: nil,
-			DialContext: (&net.Dialer{
-				Timeout:   time.Duration(connectMs) * time.Millisecond,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			ResponseHeaderTimeout: time.Duration(headerMs) * time.Millisecond,
-			MaxIdleConns:          256,
-			MaxIdleConnsPerHost:   64,
-			IdleConnTimeout:       90 * time.Second,
-			DisableCompression:    true,
-			ForceAttemptHTTP2:     false,
-		}
+		baseTr = deps.Transport.Clone()
 	}
 
-	initSnap := buildRoutingSnapshot(cfg)
 	recMgr := deps.Recovery
 	if recMgr == nil {
 		recMgr = recovery.NewTierManager(cfg, clock)
@@ -229,13 +276,20 @@ func NewRouter(deps Dependencies) (Router, error) {
 		residency:          NewResidencyManager(cfg.Pools, clock),
 		onSliceSleepChange: deps.OnSliceSleepChange,
 		prefix:             prefixIdx,
-		transport:          tr,
-		httpClient:         &http.Client{Transport: tr, CheckRedirect: blockUpstreamRedirects},
+		baseTransport:      baseTr,
+		lookupIPAddr:       deps.LookupIPAddr,
 		clock:              clock,
 		randIntN:           randIntN,
 		envLookup:          envLookup,
-		admissionMu:        make(map[string]*sync.Mutex, len(initSnap.modelCandidates)),
 	}
+
+	initSpec := buildTransportSpec(cfg)
+	initTr := rt.buildTransport(initSpec)
+	initSnap := buildRoutingSnapshot(cfg, initSpec, initTr, &http.Client{
+		Transport:     initTr,
+		CheckRedirect: blockUpstreamRedirects,
+	})
+	rt.admissionMu = make(map[string]*sync.Mutex, len(initSnap.modelCandidates))
 	for modelID := range initSnap.modelCandidates {
 		rt.admissionMu[modelID] = &sync.Mutex{}
 	}
@@ -269,7 +323,48 @@ func NewRouter(deps Dependencies) (Router, error) {
 	return rt, nil
 }
 
-func buildRoutingSnapshot(cfg *planner.MeshConfig) *routingSnapshot {
+func (rt *meshRouter) buildTransport(spec transportSpec) *http.Transport {
+	baseDialer := &net.Dialer{
+		Timeout:   spec.connectTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	safeDial := planner.NewSafeDialContext(
+		baseDialer,
+		spec.allowedCIDRs,
+		spec.allowedEgressDomains,
+		rt.lookupIPAddr,
+	)
+
+	if rt.baseTransport != nil {
+		tr := rt.baseTransport.Clone()
+		tr.DisableCompression = true
+		if tr.DialContext == nil {
+			tr.DialContext = safeDial
+		}
+		if tr.ResponseHeaderTimeout == 0 {
+			tr.ResponseHeaderTimeout = spec.respHeaderTimeout
+		}
+		return tr
+	}
+
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           safeDial,
+		ResponseHeaderTimeout: spec.respHeaderTimeout,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     false,
+	}
+}
+
+func buildRoutingSnapshot(
+	cfg *planner.MeshConfig,
+	trSpec transportSpec,
+	tr *http.Transport,
+	client *http.Client,
+) *routingSnapshot {
 	snap := &routingSnapshot{
 		cfg:              cfg,
 		meshConfigSHA256: recovery.ComputeMeshConfigSHA256(cfg),
@@ -281,6 +376,9 @@ func buildRoutingSnapshot(cfg *planner.MeshConfig) *routingSnapshot {
 		poolCandidates:   make(map[string][]Candidate, len(cfg.Pools)),
 		poolSliceIDs:     make(map[string][]string, len(cfg.Pools)),
 		sliceAdapters:    make(map[string]planner.TelemetryAdapter),
+		transportMeta:    trSpec,
+		transport:        tr,
+		httpClient:       client,
 	}
 
 	for _, n := range cfg.Nodes {
@@ -373,7 +471,28 @@ func (rt *meshRouter) Reload(newCfg *planner.MeshConfig) error {
 	rt.reloadMu.Lock()
 	defer rt.reloadMu.Unlock()
 
-	newSnap := buildRoutingSnapshot(newCfg)
+	oldSnap := rt.snap.Load()
+	newSpec := buildTransportSpec(newCfg)
+	var (
+		newTr     *http.Transport
+		newClient *http.Client
+		retiredTr *http.Transport
+	)
+	if oldSnap != nil && oldSnap.transport != nil && oldSnap.httpClient != nil && oldSnap.transportMeta.equal(newSpec) {
+		newTr = oldSnap.transport
+		newClient = oldSnap.httpClient
+	} else {
+		newTr = rt.buildTransport(newSpec)
+		newClient = &http.Client{
+			Transport:     newTr,
+			CheckRedirect: blockUpstreamRedirects,
+		}
+		if oldSnap != nil && oldSnap.transport != nil {
+			retiredTr = oldSnap.transport
+		}
+	}
+
+	newSnap := buildRoutingSnapshot(newCfg, newSpec, newTr, newClient)
 
 	// Ensure per-model admission mutexes exist before publishing newSnap.
 	rt.admissionMapMu.Lock()
@@ -393,6 +512,9 @@ func (rt *meshRouter) Reload(newCfg *planner.MeshConfig) error {
 		topo := breaker.SliceTopologyFromPools(newCfg.Pools)
 		syncer.SyncSlices(newCfg.CircuitBreaker, newSnap.allSliceIDs, targets, topo)
 	}
+	if netSyncer, ok := rt.metrics.(telemetryNetworkSyncer); ok {
+		netSyncer.SyncNetworkPolicy(newCfg.Network.AllowedCIDRs, newCfg.Network.AllowedEgressDomains)
+	}
 	if syncer, ok := rt.metrics.(telemetrySyncer); ok {
 		syncer.SyncPools(newCfg.Telemetry, newCfg.Pools)
 	}
@@ -410,6 +532,14 @@ func (rt *meshRouter) Reload(newCfg *planner.MeshConfig) error {
 	}
 
 	rt.snap.Store(newSnap)
+	if retiredTr != nil {
+		// CloseIdleConnections only closes idle keep-alive sockets; in-flight streams
+		// bound to the previous snapshot continue uninterrupted.
+		retiredTr.CloseIdleConnections()
+		rt.lifeMu.Lock()
+		rt.retiredTransports = append(rt.retiredTransports, retiredTr)
+		rt.lifeMu.Unlock()
+	}
 	rt.reloadCount.Add(1)
 	return nil
 }
@@ -795,8 +925,17 @@ func (rt *meshRouter) Close() error {
 		if rt.prefix != nil {
 			closeErr = rt.prefix.Close()
 		}
-		if rt.transport != nil {
-			rt.transport.CloseIdleConnections()
+		if curSnap := rt.snap.Load(); curSnap != nil && curSnap.transport != nil {
+			curSnap.transport.CloseIdleConnections()
+		}
+		rt.lifeMu.Lock()
+		retired := slices.Clone(rt.retiredTransports)
+		rt.retiredTransports = nil
+		rt.lifeMu.Unlock()
+		for _, tr := range retired {
+			if tr != nil {
+				tr.CloseIdleConnections()
+			}
 		}
 	})
 	return closeErr

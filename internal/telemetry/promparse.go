@@ -50,6 +50,7 @@ const (
 	slotLlamaCppRunning
 	slotLlamaCppDeferred
 	slotLlamaCppKVUsage
+	slotLlamaCppBusySlotsPerDecode
 
 	// Generic adapter slots.
 	slotGenericRunning
@@ -144,12 +145,14 @@ type nkiAgg struct {
 }
 
 type llamacppAgg struct {
-	running    float64
-	hasRunning bool
-	deferred   float64
-	hasWait    bool
-	kvUsage    float64
-	hasKVUsage bool
+	running         float64
+	hasRunning      bool
+	deferred        float64
+	hasWait         bool
+	kvUsage         float64
+	hasKVUsage      bool
+	busySlotsPerDec float64
+	hasBusySlots    bool
 }
 
 type genericAgg struct {
@@ -514,6 +517,8 @@ func classifyLlamaCppMetric(name []byte) metricSlot {
 		return slotLlamaCppDeferred
 	case "kv_cache_usage_ratio":
 		return slotLlamaCppKVUsage
+	case "n_busy_slots_per_decode":
+		return slotLlamaCppBusySlotsPerDecode
 	default:
 		return slotNone
 	}
@@ -749,6 +754,10 @@ func (a *streamAggregator) recordSample(slot metricSlot, labels parsedLabels, va
 			a.llamacpp.kvUsage = clamped
 			a.llamacpp.hasKVUsage = true
 		}
+	case slotLlamaCppBusySlotsPerDecode:
+		a.matchedQueueKV++
+		a.llamacpp.busySlotsPerDec += val
+		a.llamacpp.hasBusySlots = true
 
 	// Generic adapter metrics.
 	case slotGenericRunning:
@@ -969,8 +978,11 @@ func (a *streamAggregator) finalizeNKIGateway(snap *SliceMetricsSnapshot, meta *
 }
 
 func (a *streamAggregator) finalizeLlamaCpp(snap *SliceMetricsSnapshot) {
-	if a.llamacpp.hasRunning {
+	switch {
+	case a.llamacpp.hasRunning:
 		snap.ScrapedRunning = a.llamacpp.running
+	case a.llamacpp.hasBusySlots:
+		snap.ScrapedRunning = a.llamacpp.busySlotsPerDec
 	}
 	if a.llamacpp.hasWait {
 		snap.ScrapedWaiting = a.llamacpp.deferred

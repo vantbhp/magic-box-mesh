@@ -145,6 +145,7 @@ type Dependencies struct {
 	Recovery           *recovery.TierManager       // Optional: defaults to recovery.NewTierManager
 	Prefix             PrefixIndex                 // Optional: defaults to NewShardedPrefixIndex
 	Transport          *http.Transport             // Optional: defaults to tuned streaming Transport (DisableCompression: true)
+	LookupIPAddr       planner.LookupIPAddrFunc    // Optional: custom DNS resolver for safe egress dialer tests
 	Clock              func() time.Time            // Optional: defaults to time.Now
 	RandIntN           func(int) int               // Optional: deterministic P2C injection for tests
 	EnvLookup          func(string) (string, bool) // Optional: defaults to os.LookupEnv

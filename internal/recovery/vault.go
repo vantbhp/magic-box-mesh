@@ -251,6 +251,29 @@ func DecodeAndValidateMesh(v *GoldenVault) (*planner.MeshConfig, []byte, error) 
 	return cfg, rawYAML, nil
 }
 
+// VerifyGoldenVaultAgainstConfig verifies v fail-closed (tamper check + embedded mesh
+// validation) and confirms constant-time equality between v.MeshConfigSHA256 and
+// ComputeMeshConfigSHA256(cfg).
+func VerifyGoldenVaultAgainstConfig(v *GoldenVault, cfg *planner.MeshConfig) error {
+	if v == nil {
+		return ErrNilVault
+	}
+	if cfg == nil {
+		return fmt.Errorf("%w: nil mesh config", ErrInvalidMeshConfig)
+	}
+	if _, _, err := DecodeAndValidateMesh(v); err != nil {
+		return err
+	}
+
+	expectedMeshSHA := strings.ToLower(strings.TrimSpace(v.MeshConfigSHA256))
+	actualMeshSHA := strings.ToLower(strings.TrimSpace(ComputeMeshConfigSHA256(cfg)))
+	if !constantTimeHexEqual(expectedMeshSHA, actualMeshSHA) {
+		return fmt.Errorf("%w: live mesh_config_sha256 (%s) does not match golden vault mesh_config_sha256 (%s)",
+			ErrVaultTampered, actualMeshSHA, expectedMeshSHA)
+	}
+	return nil
+}
+
 // LoadGoldenVault reads and strictly decodes a GoldenVault JSON file from disk.
 func LoadGoldenVault(path string) (*GoldenVault, error) {
 	f, err := os.Open(path)

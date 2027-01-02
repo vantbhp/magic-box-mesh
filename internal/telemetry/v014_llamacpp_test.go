@@ -102,4 +102,124 @@ func TestV014_LlamaCppPrometheusParsingAndSanitization(t *testing.T) {
 			t.Fatalf("invalid samples leaked into snapshot: %+v", snap)
 		}
 	})
+
+	t.Run("homebrew_llama_server_build_13368_idle_preserves_zero_running", func(t *testing.T) {
+		// Exact Prometheus exposition emitted by Homebrew llama-server v1.2.0 build 13368
+		// when idle (note: llamacpp:kv_cache_usage_ratio is absent and n_busy_slots_per_decode is 1).
+		payload := strings.Join([]string{
+			"# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.",
+			"# TYPE llamacpp:prompt_tokens_total counter",
+			"llamacpp:prompt_tokens_total 0",
+			"# HELP llamacpp:prompt_seconds_total Prompt process time",
+			"# TYPE llamacpp:prompt_seconds_total counter",
+			"llamacpp:prompt_seconds_total 0",
+			"# HELP llamacpp:tokens_predicted_total Number of generation tokens processed.",
+			"# TYPE llamacpp:tokens_predicted_total counter",
+			"llamacpp:tokens_predicted_total 0",
+			"# HELP llamacpp:tokens_predicted_seconds_total Predict process time",
+			"# TYPE llamacpp:tokens_predicted_seconds_total counter",
+			"llamacpp:tokens_predicted_seconds_total 0",
+			"# HELP llamacpp:n_decode_total Total number of llama_decode() calls",
+			"# TYPE llamacpp:n_decode_total counter",
+			"llamacpp:n_decode_total 0",
+			"# HELP llamacpp:n_busy_slots_per_decode Average number of busy slots per llama_decode() call",
+			"# TYPE llamacpp:n_busy_slots_per_decode counter",
+			"llamacpp:n_busy_slots_per_decode 1",
+			"# HELP llamacpp:prompt_tokens_seconds Average prompt throughput in tokens/s.",
+			"# TYPE llamacpp:prompt_tokens_seconds gauge",
+			"llamacpp:prompt_tokens_seconds 0",
+			"# HELP llamacpp:predicted_tokens_seconds Average generation throughput in tokens/s.",
+			"# TYPE llamacpp:predicted_tokens_seconds gauge",
+			"llamacpp:predicted_tokens_seconds 0",
+			"# HELP llamacpp:requests_processing Number of requests processing.",
+			"# TYPE llamacpp:requests_processing gauge",
+			"llamacpp:requests_processing 0",
+			"# HELP llamacpp:requests_deferred Number of requests deferred.",
+			"# TYPE llamacpp:requests_deferred gauge",
+			"llamacpp:requests_deferred 0",
+		}, "\n") + "\n"
+
+		snap, err := ParsePrometheusStream(
+			strings.NewReader(payload),
+			planner.AdapterLlamaCpp,
+			"",
+			nil,
+			DefaultMaxScrapeBodyBytes,
+		)
+		if err != nil {
+			t.Fatalf("ParsePrometheusStream(build 13368 idle): %v", err)
+		}
+		if snap.ScrapedRunning != 0 {
+			t.Fatalf("idle ScrapedRunning = %v, want 0 (must not overwrite requests_processing=0 with n_busy_slots_per_decode=1)", snap.ScrapedRunning)
+		}
+		if snap.ScrapedWaiting != 0 {
+			t.Fatalf("idle ScrapedWaiting = %v, want 0", snap.ScrapedWaiting)
+		}
+		if snap.HasKVUsage || snap.KVUsage != -1.0 {
+			t.Fatalf("absent kv_cache_usage_ratio: HasKVUsage=%t KVUsage=%v, want false/-1.0", snap.HasKVUsage, snap.KVUsage)
+		}
+		if snap.MatchedSeries != 3 || snap.InvalidFloats != 0 || snap.ParseErrors != 0 {
+			t.Fatalf("unexpected counts: matched=%d invalid=%d parseErr=%d",
+				snap.MatchedSeries, snap.InvalidFloats, snap.ParseErrors)
+		}
+	})
+
+	t.Run("homebrew_llama_server_build_13368_active_and_fallback_and_sanitization", func(t *testing.T) {
+		activePayload := strings.Join([]string{
+			"llamacpp:n_busy_slots_per_decode 2",
+			"llamacpp:requests_processing 3",
+			"llamacpp:requests_deferred 1",
+		}, "\n") + "\n"
+
+		snapActive, err := ParsePrometheusStream(
+			strings.NewReader(activePayload),
+			planner.AdapterLlamaCpp,
+			"",
+			nil,
+			DefaultMaxScrapeBodyBytes,
+		)
+		if err != nil {
+			t.Fatalf("ParsePrometheusStream(active): %v", err)
+		}
+		if snapActive.ScrapedRunning != 3 || snapActive.ScrapedWaiting != 1 || snapActive.MatchedSeries != 3 || snapActive.HasKVUsage {
+			t.Fatalf("unexpected active snapshot: %+v", snapActive)
+		}
+
+		// When requests_processing is absent, n_busy_slots_per_decode acts as fallback running count.
+		fallbackPayload := "llamacpp:n_busy_slots_per_decode 2\n"
+		snapFallback, err := ParsePrometheusStream(
+			strings.NewReader(fallbackPayload),
+			planner.AdapterLlamaCpp,
+			"",
+			nil,
+			DefaultMaxScrapeBodyBytes,
+		)
+		if err != nil {
+			t.Fatalf("ParsePrometheusStream(fallback): %v", err)
+		}
+		if snapFallback.ScrapedRunning != 2 || snapFallback.MatchedSeries != 1 {
+			t.Fatalf("unexpected fallback snapshot: %+v", snapFallback)
+		}
+
+		// Invalid float values on n_busy_slots_per_decode must be rejected.
+		badPayload := strings.Join([]string{
+			"llamacpp:n_busy_slots_per_decode NaN",
+			"llamacpp:n_busy_slots_per_decode +Inf",
+			"llamacpp:n_busy_slots_per_decode -Inf",
+			"llamacpp:n_busy_slots_per_decode -1",
+		}, "\n") + "\n"
+		snapBad, err := ParsePrometheusStream(
+			strings.NewReader(badPayload),
+			planner.AdapterLlamaCpp,
+			"",
+			nil,
+			DefaultMaxScrapeBodyBytes,
+		)
+		if err != nil {
+			t.Fatalf("ParsePrometheusStream(bad busy slots): %v", err)
+		}
+		if snapBad.InvalidFloats != 4 || snapBad.MatchedSeries != 0 || snapBad.ScrapedRunning != 0 {
+			t.Fatalf("invalid n_busy_slots_per_decode leaked: %+v", snapBad)
+		}
+	})
 }

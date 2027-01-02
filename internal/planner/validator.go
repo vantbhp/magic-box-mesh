@@ -5,6 +5,7 @@ package planner
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -109,7 +110,7 @@ var (
 	}
 	validInterconnectsByVendor = map[Vendor]map[string]bool{
 		VendorNVIDIA: {
-			"nvswitch_4": true, "nvswitch_5": true, "nvlink_bridge_pair": true,
+			"nvlink_3": true, "nvswitch_4": true, "nvswitch_5": true, "nvlink_bridge_pair": true,
 			"local_pcie": true, "pcie_gen5": true, "infiniband_ndr": true, "roce_v2": true,
 		},
 		VendorAMD: {
@@ -493,7 +494,7 @@ func (v *validatorCtx) checkGuard03HardwareAlignment() {
 		if !ok {
 			v.add(GuardCode03, SeverityError, scope,
 				fmt.Sprintf("unknown hardware SKU %q", n.SKU),
-				"Use a verified catalog SKU (H100_SXM, H100_NVL, H200_SXM, B200_SXM, B300_SXM, MI300X, MI325X, MI350X, MI355X, trn1.2xlarge, trn2.48xlarge, trn3.48xlarge, tpu_v5p, tpu_v6e)")
+				"Use a verified catalog SKU (A100_SXM4_40G, A100_SXM4_80G, H100_SXM, H100_NVL, H200_SXM, B200_SXM, B300_SXM, RTX_PRO_6000_BLACKWELL, MI300X, MI325X, MI350X, MI355X, trn1.2xlarge, trn2.48xlarge, trn3.48xlarge, tpu_v5p, tpu_v6e)")
 			continue
 		}
 		v.profiles[n.NodeID] = prof
@@ -2229,6 +2230,17 @@ func (v *validatorCtx) checkGuard10ListenAndTailscaleCIDRs() {
 		}
 	}
 
+	validEgressDomains := make(map[string]bool, len(netCfg.AllowedEgressDomains))
+	for _, domain := range netCfg.AllowedEgressDomains {
+		if err := ValidateEgressDomain(domain); err != nil {
+			v.add(GuardCode10, SeverityError, "network.allowed_egress_domains",
+				fmt.Sprintf("invalid allowed_egress_domains entry %q: %v", domain, err),
+				"Use strict lowercase FQDN hostnames only (no scheme, port, path, wildcard '*', whitespace, IP literal, or localhost)")
+			continue
+		}
+		validEgressDomains[domain] = true
+	}
+
 	dataClass, dataErr := ClassifyListenAddr(netCfg.ListenDataPlane)
 	if dataErr != nil {
 		v.add(GuardCode10, SeverityError, "network.listen_data_plane",
@@ -2303,23 +2315,52 @@ func (v *validatorCtx) checkGuard10ListenAndTailscaleCIDRs() {
 	}
 
 	// Unconditionally block cloud metadata & link-local IPs (169.254.0.0/16, fe80::/10,
-	// fd00:ec2::254, 100.100.100.200) and enforce AllowedCIDRs across ALL network modes.
+	// fd00:ec2::254, 100.100.100.200), enforce AllowedCIDRs on literal IPs/localhost,
+	// and fail-closed reject non-literal DNS hostnames unless exact-matched in
+	// network.allowed_egress_domains over https://.
 	for _, p := range v.cfg.Pools {
 		for _, sl := range p.Slices {
-			blocked, blockedIP, metaErr := IsEndpointMetadataOrLinkLocal(sl.Endpoint)
-			if metaErr == nil && blocked {
-				v.add(GuardCode10, SeverityError, "slice:"+sl.SliceID+".endpoint",
-					fmt.Sprintf("slice endpoint %q targets blocked cloud metadata or link-local IP %s", sl.Endpoint, blockedIP),
-					"Point slice endpoints strictly to private accelerator hosts; cloud IMDS and link-local ranges are forbidden")
+			u, parseErr := url.Parse(strings.TrimSpace(sl.Endpoint))
+			if parseErr != nil || u.Hostname() == "" {
 				continue
 			}
-			if len(netCfg.AllowedCIDRs) > 0 {
-				ok, err := IsEndpointInCIDRs(sl.Endpoint, netCfg.AllowedCIDRs)
-				if err != nil || !ok {
-					v.add(GuardCode10, SeverityError, "slice:"+sl.SliceID+".endpoint",
-						fmt.Sprintf("slice endpoint %q is outside network.allowed_cidrs %v", sl.Endpoint, netCfg.AllowedCIDRs),
-						"Bind slice endpoints to literal IPs within network.allowed_cidrs")
+			host := u.Hostname()
+			isLiteralOrLocalhost := strings.EqualFold(host, "localhost")
+			if !isLiteralOrLocalhost {
+				if _, ipErr := netip.ParseAddr(host); ipErr == nil {
+					isLiteralOrLocalhost = true
 				}
+			}
+
+			if isLiteralOrLocalhost {
+				blocked, blockedIP, metaErr := IsEndpointMetadataOrLinkLocal(sl.Endpoint)
+				if metaErr == nil && blocked {
+					v.add(GuardCode10, SeverityError, "slice:"+sl.SliceID+".endpoint",
+						fmt.Sprintf("slice endpoint %q targets blocked cloud metadata or link-local IP %s", sl.Endpoint, blockedIP),
+						"Point slice endpoints strictly to private accelerator hosts; cloud IMDS and link-local ranges are forbidden")
+					continue
+				}
+				if len(netCfg.AllowedCIDRs) > 0 {
+					ok, err := IsEndpointInCIDRs(sl.Endpoint, netCfg.AllowedCIDRs)
+					if err != nil || !ok {
+						v.add(GuardCode10, SeverityError, "slice:"+sl.SliceID+".endpoint",
+							fmt.Sprintf("slice endpoint %q is outside network.allowed_cidrs %v", sl.Endpoint, netCfg.AllowedCIDRs),
+							"Bind slice endpoints to literal IPs within network.allowed_cidrs")
+					}
+				}
+				continue
+			}
+
+			if len(netCfg.AllowedEgressDomains) == 0 || !validEgressDomains[host] {
+				v.add(GuardCode10, SeverityError, "slice:"+sl.SliceID+".endpoint",
+					fmt.Sprintf("slice endpoint host %q is not a literal IP and is not exact-matched in network.allowed_egress_domains", host),
+					"Bind slice endpoints to literal IPs within network.allowed_cidrs, or explicitly allowlist the exact lowercase FQDN in network.allowed_egress_domains")
+				continue
+			}
+			if u.Scheme != "https" {
+				v.add(GuardCode10, SeverityError, "slice:"+sl.SliceID+".endpoint",
+					fmt.Sprintf("slice endpoint %q uses forbidden scheme %q for egress domain %q (https required)", sl.Endpoint, u.Scheme, host),
+					"Use https:// for all allowlisted network.allowed_egress_domains endpoints")
 			}
 		}
 	}
